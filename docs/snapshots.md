@@ -10,7 +10,7 @@ implemented in `src/supervisor.rs`:
 | `--snapshot-after-boot <tag>` | Supervisor hook (no QEMU arg) | After `sys.boot_completed=1` plus a 20 s settle, `savevm <tag>` runs. In `fgo-test` the point is after boot/keyguard/`adb root`, **before** install. |
 | `--loadvm <tag>` | QEMU startup arg (`-loadvm <tag>`) | Restores the tagged snapshot instead of cold-booting. Fails fast before spawn if `qemu-img snapshot -l` does not list the tag on the data disk. |
 | `--snapshot-before-shutdown <tag>` | Supervisor hook (no QEMU arg) | `savevm <tag>` just before final shutdown — an end-of-run checkpoint (e.g. post-download state), with no settle wait. |
-| `--skip-install` (`fgo-test` only) | Supervisor hook (no QEMU arg) | Resume mode for `--loadvm`: skips `install-multiple`, the Houdini sfs push/wait, the logcat clear, and the monkey launch, so a restored already-running app (e.g. mid-download) is shepherded by the drive/late phases instead of being killed and relaunched. `pm path` still verifies the package is present in the snapshot. |
+| `--skip-install` (`fgo-test` only) | Supervisor hook (no QEMU arg) | Resume mode for `--loadvm`: skips `install-multiple`, the Houdini sfs push/wait, the snapshot-after-boot capture, and the monkey launch, so a restored already-running app (e.g. mid-download) is shepherded by the drive/late phases instead of being killed and relaunched. The restored logcat is preserved to `fgo-logcat-restored.txt` before the usual enlarge+clear, scoping end-of-run classification to the resumed epoch. `pm path` still verifies the package is present in the snapshot. |
 
 Capture uses `savevm` sent as an HMP command over QMP
 (`human-monitor-command`), because the proper QMP snapshot-save is an

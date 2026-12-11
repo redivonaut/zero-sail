@@ -113,7 +113,10 @@ pub struct QemuConfig {
     /// snapshot. Skips `install-multiple` (which would kill the running
     /// game process), the nativebridge-ready wait, the logcat clear, and
     /// the monkey launch; the drive/late phases then shepherd the
-    /// restored process. Supervisor-side only: never emits a QEMU arg.
+    /// restored process. The restored session's logcat is first preserved
+    /// to `fgo-logcat-restored.txt`, then the guest buffers are enlarged
+    /// and cleared so end-of-run classification scans only the resumed
+    /// epoch. Supervisor-side only: never emits a QEMU arg.
     pub skip_install: bool,
 }
 
@@ -1967,8 +1970,11 @@ fn capture_smaps(s: &AndroidSession, dir: &Path, label: &str) -> String {
 /// (`AndroidSession` serial shell present; see module docs).
 /// `cfg.skip_install` resumes a `--loadvm` snapshot in which FGO is
 /// already installed/running: install-multiple, the Houdini push/wait,
-/// the logcat clear, and the monkey launch are skipped so the restored
-/// process (e.g. mid-download) is shepherded rather than killed.
+/// the snapshot-after-boot capture, and the monkey launch are skipped
+/// so the restored process (e.g. mid-download) is shepherded rather
+/// than killed; its logcat is preserved to `fgo-logcat-restored.txt`
+/// before the usual enlarge+clear scopes classification to the
+/// resumed epoch.
 pub fn run_fgo_test(
     cfg: &QemuConfig,
     boot_timeout: Duration,
@@ -1976,16 +1982,26 @@ pub fn run_fgo_test(
     screendump_dir: &Path,
     late_rounds: u32,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    if apk_paths.is_empty() {
+    if cfg.skip_install && cfg.loadvm.is_none() {
+        return Err(
+            "--skip-install requires --loadvm TAG: resume mode shepherds an \
+             already-running game restored from a snapshot (without a restore \
+             the package may not be installed and nothing is running)"
+                .into(),
+        );
+    }
+    if !cfg.skip_install && apk_paths.is_empty() {
         return Err("fgo-test requires at least one APK path".into());
     }
-    for p in apk_paths {
-        if !p.exists() {
-            return Err(format!(
-                "APK not found: {} (extract the .xapk splits into a directory first)",
-                p.display()
-            )
-            .into());
+    if !cfg.skip_install {
+        for p in apk_paths {
+            if !p.exists() {
+                return Err(format!(
+                    "APK not found: {} (extract the .xapk splits into a directory first)",
+                    p.display()
+                )
+                .into());
+            }
         }
     }
     std::fs::create_dir_all(screendump_dir)?;
@@ -2033,8 +2049,20 @@ pub fn run_fgo_test(
     // Optional snapshot point: booted + settled, before install. Restoring
     // later reverts the disk to here, so installs/downloads are redone —
     // that trade (reinstall cost vs saved boot) is what the prototype
-    // measures.
-    s.maybe_save_snapshot_after_boot();
+    // measures. In --skip-install resume mode this capture is skipped:
+    // re-saving ~20 s after restore would replace the checkpoint being
+    // resumed from (same tag) or pin a later restore to this early-resume
+    // point (new tag), discarding the resumed run's later progress.
+    if cfg.skip_install {
+        if cfg.snapshot_after_boot.is_some() {
+            s.steps.push(
+                "--skip-install set: skipping snapshot-after-boot capture (would re-capture the restored session)"
+                    .to_string(),
+            );
+        }
+    } else {
+        s.maybe_save_snapshot_after_boot();
+    }
 
     // --- Houdini translator (must be in place before ARM .so loads) -------
     // Push while the install below runs; the guest nativebridge service
@@ -2103,10 +2131,13 @@ pub fn run_fgo_test(
                 .adb_device(&install_args, Duration::from_secs(600))
                 .unwrap_or_else(|| "<adb install-multiple produced no output>".to_string());
         }
-        let t = install_out.trim().to_string();
-        s.steps
-            .push(format!("adb install-multiple [{}]: {}", apk_names.join(", "), t));
-        t
+        let text = install_out.trim().to_string();
+        s.steps.push(format!(
+            "adb install-multiple [{}]: {}",
+            apk_names.join(", "),
+            text
+        ));
+        text
     };
 
     let pm_path = s
@@ -2114,8 +2145,15 @@ pub fn run_fgo_test(
         .map(|o| o.trim().to_string())
         .unwrap_or_default();
     s.steps.push(format!("pm path: {pm_path}"));
+    // Resume mode has no install output to cross-check, so require the
+    // canonical `pm path` prefix (an error string must not false-pass).
+    let package_present = if cfg.skip_install {
+        pm_path.starts_with("package:")
+    } else {
+        !pm_path.is_empty()
+    };
     let install_ok =
-        (cfg.skip_install || install_text.contains("Success")) && !pm_path.is_empty();
+        (cfg.skip_install || install_text.contains("Success")) && package_present;
 
     if let Some(info) = s.adb_shell(
         "dumpsys package com.aniplex.fategrandorder | grep -iE 'primaryCpuAbi|secondaryCpuAbi|versionName|codePath|legacyNativeLibrary'",
@@ -2155,7 +2193,7 @@ pub fn run_fgo_test(
         let _ = s.shutdown();
         let _ = s.serial_log_text();
         return Err(format!(
-            "{}\nfgo-test INSTALL FAILED (see install-multiple output above; NO_MATCHING_ABIS \
+            "{}\nfgo-test INSTALL FAILED (see install / pm path steps above; NO_MATCHING_ABIS \
              means this guest lacks the split's ABI/bridge)",
             s.steps.join("\n")
         )
@@ -2173,6 +2211,7 @@ pub fn run_fgo_test(
         // Restored session: the bridge is already loaded (the game is
         // running under it); polling for libhoudini.so would just burn
         // minutes on guests whose bridge is not Houdini (Bliss 16).
+        houdini_ready = true;
         s.steps.push(
             "--skip-install set: skipping nativebridge-ready wait (restored session)"
                 .to_string(),
@@ -2201,11 +2240,31 @@ pub fn run_fgo_test(
     // Play-services spam within a minute — verified), then clear so the
     // post-launch dump contains the game's whole lifetime.
     if cfg.skip_install {
-        // Resume mode: keep the restored session's logcat (it holds the
-        // download's history); clearing would erase the evidence.
-        s.steps.push(
-            "--skip-install set: skipping logcat clear (preserving restored-lifetime logcat)"
-                .to_string(),
+        // Resume mode: preserve the restored session's logcat (the
+        // download's history) to a host file, then enlarge + clear the
+        // guest buffers exactly like a fresh launch. Clearing after
+        // preserving scopes the end-of-run init/render classification to
+        // the resumed epoch — scanning the whole restored buffer could
+        // flip a clean resumed run on a pre-restore crash signature —
+        // and the 16M enlarge prevents eviction of the resumed history.
+        match s.adb_device(&["logcat", "-d"], Duration::from_secs(90)) {
+            Some(lc) => {
+                let path = screendump_dir.join("fgo-logcat-restored.txt");
+                let _ = std::fs::write(&path, &lc);
+                s.steps.push(format!(
+                    "--skip-install: preserved restored-session logcat -> {} ({} bytes); clearing guest buffers for resumed-epoch classification",
+                    path.display(),
+                    lc.len()
+                ));
+            }
+            None => s.steps.push(
+                "--skip-install: could not dump restored-session logcat before clearing (continuing)"
+                    .to_string(),
+            ),
+        }
+        let _ = s.adb_shell(
+            "for b in main system crash events radio; do logcat -b $b -G 16M; done; logcat -c",
+            Duration::from_secs(30),
         );
     } else {
         let _ = s.adb_shell(
@@ -2751,7 +2810,7 @@ pub fn run_fgo_test(
         .into())
     } else if launched && !init_failed {
         s.steps.push(
-            "fgo-test OK: FGO installed and launched (foreground activity is FGO, no native-load failure in logcat); Rank A reached"
+            "fgo-test OK: FGO installed and launched (or resumed via --skip-install; foreground activity is FGO, no native-load failure in logcat); Rank A reached"
                 .to_string(),
         );
         Ok(s.steps.join("\n"))
@@ -2765,7 +2824,7 @@ pub fn run_fgo_test(
         .into())
     } else {
         Err(format!(
-            "{}\nfgo-test NOT LAUNCHED: FGO not in foreground after launch (see screendumps/logcat)",
+            "{}\nfgo-test NOT LAUNCHED: FGO not in foreground after launch/resume (see screendumps/logcat)",
             s.steps.join("\n")
         )
         .into())

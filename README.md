@@ -161,7 +161,7 @@ end of a run (e.g. post-download) for the same kind of restore. Restoring
 a mid-download checkpoint via plain `fgo-test` would still reinstall and
 relaunch (killing the running game), so `fgo-test --skip-install` resumes
 a restored session instead: it skips install-multiple, the Houdini
-push/wait, the logcat clear, and the monkey launch, and lets the
+push/wait, the snapshot-after-boot capture, and the monkey launch (preserving the restored logcat to a file first), and lets the
 drive/late phases shepherd the already-running app. Whether a restored
 download's network connections resume cleanly is exactly what the
 in-progress Bliss 16 classification run measures. Keyguard

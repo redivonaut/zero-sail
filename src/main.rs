@@ -75,8 +75,8 @@ USAGE:
                              `--skip-install` resumes a `--loadvm` session
                              without reinstalling or relaunching (FGO already
                              installed/running in the snapshot; skips
-                             install-multiple, the nativebridge wait, the
-                             logcat clear, and the monkey launch).
+                             install-multiple, the Houdini push/wait, the
+                             snapshot-after-boot capture, restored-logcat preserve+clear, and the monkey launch).
   zero-sail help               This text
 
 With no subcommand, `probe` runs.
@@ -623,8 +623,17 @@ fn main() -> ExitCode {
                     }
                 }
                 Err(e) => {
-                    eprintln!("fgo-test FAILED: cannot read apk dir {}: {e}", apk_dir.display());
-                    return ExitCode::FAILURE;
+                    if cfg.skip_install {
+                        // Resume mode never reads the APKs; a missing/unreadable
+                        // apk-dir must not fail a snapshot resume pre-spawn.
+                        eprintln!(
+                            "note: --skip-install resume ignores apk dir {} ({e})",
+                            apk_dir.display()
+                        );
+                    } else {
+                        eprintln!("fgo-test FAILED: cannot read apk dir {}: {e}", apk_dir.display());
+                        return ExitCode::FAILURE;
+                    }
                 }
             }
             apk_paths.sort_by(|a, b| {
@@ -662,5 +671,32 @@ fn main() -> ExitCode {
             eprintln!("unknown subcommand: {other}\n\n{USAGE}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn skip_install_parses_in_any_position() {
+        for a in [
+            vec!["fgo-test", "--skip-install", "--loadvm", "tag1"],
+            vec!["fgo-test", "--loadvm", "tag1", "--skip-install"],
+            vec!["fgo-test", "--guest", "bliss16", "--skip-install"],
+        ] {
+            let cfg = parse_config_args(&argv(&a), QemuConfig::default());
+            assert!(cfg.skip_install, "argv: {a:?}");
+        }
+        let cfg = parse_config_args(
+            &argv(&["fgo-test", "--loadvm", "tag1"]),
+            QemuConfig::default(),
+        );
+        assert!(!cfg.skip_install);
+        assert_eq!(cfg.loadvm.as_deref(), Some("tag1"));
     }
 }
