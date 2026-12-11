@@ -5,3 +5,4 @@
 *.iso
 userdata*/
 *.log
+__pycache__/

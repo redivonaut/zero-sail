@@ -250,7 +250,7 @@ fn main() -> ExitCode {
                 kernel: Some(PathBuf::from("images/android-x86/kernel")),
                 initrd: Some(PathBuf::from("images/android-x86/initrd.img")),
                 append: Some(
-                    "root=/dev/ram0 console=ttyS0,115200 loglevel=7 SETUPWIZARD=0".to_string(),
+                    "root=/dev/ram0 console=ttyS0,115200 loglevel=7 SETUPWIZARD=0 DATA=/dev/sda1".to_string(),
                 ),
                 serial_log: Some(PathBuf::from("images/android-boot.log")),
                 serial_socket_port: Some(7777),
@@ -367,7 +367,7 @@ fn main() -> ExitCode {
                 kernel: Some(PathBuf::from("images/android-x86/kernel")),
                 initrd: Some(PathBuf::from("images/android-x86/initrd.img")),
                 append: Some(
-                    "root=/dev/ram0 console=ttyS0,115200 loglevel=7 SETUPWIZARD=0".to_string(),
+                    "root=/dev/ram0 console=ttyS0,115200 loglevel=7 SETUPWIZARD=0 DATA=/dev/sda1".to_string(),
                 ),
                 serial_log: Some(PathBuf::from("images/android-boot.log")),
                 serial_socket_port: Some(7777),
@@ -383,6 +383,7 @@ fn main() -> ExitCode {
             };
             cfg = parse_config_args(&args, cfg);
             let mut timeout_secs: u64 = 180;
+            let mut late_rounds: u32 = 8;
             let mut apk_dir = PathBuf::from("images/fgo/armeabi_v7a");
             let mut screendump_dir = PathBuf::from("images/fgo-test");
             let mut i = 1;
@@ -404,6 +405,12 @@ fn main() -> ExitCode {
                     "--screendump-dir" => {
                         if let Some(v) = next {
                             screendump_dir = PathBuf::from(v);
+                        }
+                        i += 1;
+                    }
+                    "--rounds" => {
+                        if let Some(v) = next {
+                            late_rounds = v.parse().unwrap_or(late_rounds);
                         }
                         i += 1;
                     }
@@ -496,6 +503,7 @@ fn main() -> ExitCode {
                 std::time::Duration::from_secs(timeout_secs),
                 &apk_paths,
                 &screendump_dir,
+                late_rounds,
             ) {
                 Ok(summary) => {
                     println!("{summary}");

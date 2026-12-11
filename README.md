@@ -31,12 +31,21 @@ macOS (`hvf`) later. Not a finished product; see the tiers below.
 - [ ] **Phase 3 — display + input**: SDL window, screenshots via QMP.
       *Interim:* headless QMP screendumps + adb `input` driving already work
       and cover research needs; a live window (SDL/VNC) is still TODO.
+- [x] **Phase 2c — persistent `/data`** (`DATA=/dev/sda1`): the initrd
+      mounts `DATA=` verbatim and never formats, so on first use the harness
+      boots the Phase 2a Alpine guest as a one-shot formatter
+      (`zero-sail-format-data` cmdline token): it insmods `sd_mod.ko`,
+      hand-writes an MBR (single Linux partition at sector 2048), formats
+      ext4 with real e2fsprogs `mke2fs`, and powers off. Later boots detect
+      the ext4 superblock (host-side `qemu-img dd` read) and reuse the disk
+      untouched — apps/settings/downloads now persist across runs.
 - [ ] **Phase 4 — FGO investigation** (`fgo-test`): install the user-supplied
       FGO splits, launch, classify from screendumps + logcat.
-      *Current result (armeabi-v7a bundle, v2.141.1):* **Tier A reached, solid.**
+      *Current result (armeabi-v7a bundle, v2.141.1):* **Tier A reached, solid;
+      Tier B blocked by a post-disclaimer stall (characterized below).**
       Installs (`Success`, `primaryCpuAbi=armeabi-v7a`), launches, and stays
       alive rendering its opening screen (Type-Moon logo + fiction
-      disclaimer). Two blockers were found and fixed along the way:
+      disclaimer). Blockers found and fixed along the way:
       (1) the 9.0-r2 ISO ships only a 0-byte `/system/lib/libhoudini.so`
       placeholder and `enable_nativebridge` has no download code — it loops
       mounting `houdini9_y.sfs` from `/data/media/0/arm/`; the harness now
@@ -49,12 +58,34 @@ macOS (`hvf`) later. Not a finished product; see the tiers below.
       ART abort, ~7 s after launch); attaching a silent-backend
       `intel-hda`/`hda-duplex` QEMU audio device (default for Android
       boots, `--audio-device` to override) fixed it — the game then runs
-      past CRIWARE initialization. The guest has no ARM64 bridge
-      (`abilist64=x86_64` only), so the arm64 bundle is expected to fail
-      `NO_MATCHING_ABIS`. Next: tap-drive past the disclaimer toward the
-      title screen (Tier B) and first asset download (Tier C); live
-      `/data` is still tmpfs, so persistence (Phase 2c, `DATA=` disk) is
-      queued before judging download capacity.
+      past CRIWARE initialization. (3) The immersive-mode confirmation
+      cling (system_server's `ImmersiveModeConfirmation`, not SystemUI)
+      stole input focus all run; the correct suppression is
+      `settings put secure immersive_mode_confirmations confirmed` (the
+      literal string, not a package list) plus `policy_control`
+      `immersive.preconfirms`, and the GOT IT button is at ~(617,202) —
+      earlier taps at y≈261 missed below the bubble and BACK is a designed
+      no-op there. The guest has no ARM64 bridge (`abilist64=x86_64` only),
+      so the arm64 bundle is expected to fail `NO_MATCHING_ABIS`.
+      *Stall characterization (disclaimer → black screen, ~90 s in, persists
+      ≥12 min):* with the overlay fixed, taps reach the game but the screen
+      goes black and never advances. Evidence from strace (all 103 threads,
+      30 s), `/proc` snapshots, and a ptrace PC/stack sampler
+      (`tools/pcdump`, SEIZE-based): UnityMain executes a tight guest-code
+      loop in Houdini's translation cache (RSP/stack return addresses in
+      libunity + il2cpp frames) while the Loading/CRI worker threads sit
+      futex-parked; the process makes **zero** network syscalls and zero
+      file reads in the stall window (guest DNS/connect/TLS to
+      `game.fate-go.jp`/`data.fate-go.jp` verified working from the shell;
+      game sockets are established then abandoned). So the wait is local —
+      most consistent with an async-load completion (futex/atomic signal)
+      lost under Houdini 9 vs Unity 6000.0.68f1, i.e. a translator
+      incompatibility rather than a network problem. Next experiment queued:
+      same harness on a newer-bridge guest (Bliss 11) as an A/B test.
+      Diagnostics tooling: `scripts/prepare-strace-guest.py` fetches Alpine
+      strace/eu-stack + libs into `images/strace-guest/`; `fgo-test` runs
+      network strace + PC sampling + root `/proc` snapshots automatically
+      (`--rounds N` shortens the late-observation phase).
 
 ## Usage
 
@@ -70,6 +101,9 @@ python scripts/prepare-android.py       # fetch Android-x86 9.0-r2 ISO + kernel/
 cargo run -- boot-android     # boot Android headless; PASS = adb sys.boot_completed=1
 cargo run -- fgo-test         # Phase 4: install splits from images/fgo/armeabi_v7a,
                               # launch FGO, screendumps + logcat to images/fgo-test/
+                              # (--rounds N shortens late observation; default 8)
+python scripts/prepare-strace-guest.py  # fetch in-guest strace tools (+ build
+                              # tools/pcdump per that script's docstring)
 cargo test                    # unit tests (accel selection, QEMU args)
 ```
 
