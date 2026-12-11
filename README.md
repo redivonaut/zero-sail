@@ -91,9 +91,12 @@ macOS (`hvf`) later. Not a finished product; see the tiers below.
       confirmed via adb-root `/proc` capture at the crash window
       (VmSize 3.65 GiB of the 4 GiB VA space, RSS 2.0 GiB; 2.2 GiB mapped
       already at the Android-x86 stall point). The arm64 bundle on Bliss installs but crashes instantly
-      (SIGSEGV at 0xdead0000 in UnityMain), so ARM64 translation there is
-      not viable for this title yet. Login (Tier D) was not reached; note
-      Play Integrity token requests already fail in-guest.
+      (SIGSEGV at 0xdead0000 in UnityMain); on Bliss 16 (ndk_translation
+      bridge) it aborts on `CHECK failed: HostPlatform::kHasF16C`, and
+      exposing F16C/AVX/XSAVE via `-cpu` turns that into SIGILL — VEX
+      execution is broken under WHPX on this host, so ARM64 is not viable
+      here yet. Login (Tier D) was not reached; note Play Integrity token
+      requests already fail in-guest.
       Diagnostics tooling: `scripts/prepare-strace-guest.py` fetches Alpine
       strace/eu-stack + libs into `images/strace-guest/`; `fgo-test` runs
       network strace + PC sampling + root `/proc` snapshots automatically
@@ -118,10 +121,12 @@ cargo run -- fgo-test         # Phase 4: install splits from images/fgo/armeabi_
                               # (--rounds N shortens late observation; default 8)
 python scripts/prepare-strace-guest.py  # fetch in-guest strace tools (+ build
                               # tools/pcdump per that script's docstring)
-# Bliss A/B guest (profile built in; prep downloads+verifies+extracts):
-python scripts/prepare-bliss.py   # Bliss 15.9.2 ISO + kernel/initrd into images/
+# Bliss A/B guests (profiles built in; prep downloads+verifies+extracts):
+python scripts/prepare-bliss.py            # Bliss 15.9.2 (Houdini bridge)
+python scripts/prepare-bliss.py --version 16  # Bliss 16.9.7 (ndk_translation)
 cargo run -- boot-android --guest bliss
 cargo run -- fgo-test --guest bliss --rounds 6
+cargo run -- fgo-test --guest bliss16 --apk-dir images/fgo/arm64_v8a
 cargo test                    # unit tests (accel selection, QEMU args)
 ```
 

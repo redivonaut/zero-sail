@@ -122,6 +122,7 @@ fn guest_profile(args: &[String]) -> GuestProfile {
             if let Some(v) = args.get(i + 1) {
                 name = match v.as_str() {
                     "bliss" => "bliss",
+                    "bliss16" => "bliss16",
                     _ => "android-x86",
                 };
             }
@@ -130,6 +131,13 @@ fn guest_profile(args: &[String]) -> GuestProfile {
         i += 1;
     }
     match name {
+        "bliss16" => GuestProfile {
+            kernel: PathBuf::from("images/bliss16/kernel"),
+            initrd: PathBuf::from("images/bliss16/initrd.img"),
+            cdrom: PathBuf::from("images/bliss16-v16.9.7.iso"),
+            disk: PathBuf::from("images/bliss16-data.qcow2"),
+            append_extra: " nomodeset HWACCEL=0",
+        },
         "bliss" => GuestProfile {
             kernel: PathBuf::from("images/bliss/kernel"),
             initrd: PathBuf::from("images/bliss/initrd.img"),

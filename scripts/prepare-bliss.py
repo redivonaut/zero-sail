@@ -24,13 +24,25 @@ import sys
 import urllib.request
 from pathlib import Path
 
-ISO_URL = (
-    "https://sourceforge.net/projects/blissos-x86/files/Official/"
-    "BlissOS15/Gapps/Generic/Bliss-v15.9.2-x86_64-OFFICIAL-gapps-20241012.iso/download"
-)
-ISO_NAME = "bliss-v15.9.2.iso"
-ISO_SIZE = 2_078_277_632
-ISO_SHA256 = "0d95b2d15a2c5e24b5fb21d068780ee6061213b45dd7dd8550f6bafc096ec713"
+# version -> (ISO url, ISO filename, size, sha256, extract subdir)
+VARIANTS = {
+    "15": (
+        "https://sourceforge.net/projects/blissos-x86/files/Official/"
+        "BlissOS15/Gapps/Generic/Bliss-v15.9.2-x86_64-OFFICIAL-gapps-20241012.iso/download",
+        "bliss-v15.9.2.iso",
+        2_078_277_632,
+        "0d95b2d15a2c5e24b5fb21d068780ee6061213b45dd7dd8550f6bafc096ec713",
+        "bliss",
+    ),
+    "16": (
+        "https://sourceforge.net/projects/blissos-x86/files/Official/"
+        "BlissOS16/Gapps/Generic/Bliss-v16.9.7-x86_64-OFFICIAL-gapps-20241011.iso/download",
+        "bliss16-v16.9.7.iso",
+        2_429_550_592,
+        "17137711fb42236640ac6fe4421fcb3bd15710065fcf75c20807c018f42e3751",
+        "bliss16",
+    ),
+}
 
 
 def download(url: str, dest: Path) -> None:
@@ -65,7 +77,9 @@ def sha256_hex(p: Path) -> str:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--force", action="store_true", help="re-download ISO even if present")
+    ap.add_argument("--version", choices=["15", "16"], default="15", help="BlissOS major version")
     args = ap.parse_args()
+    ISO_URL, ISO_NAME, ISO_SIZE, ISO_SHA256, OUT_SUBDIR = VARIANTS[args.version]
 
     root = Path(__file__).resolve().parent.parent
     images = root / "images"
@@ -90,7 +104,7 @@ def main() -> int:
         print(f"ERROR: sha256 mismatch:\n  got      {digest}\n  expected {ISO_SHA256}")
         return 1
 
-    out_dir = images / "bliss"
+    out_dir = images / OUT_SUBDIR
     out_dir.mkdir(parents=True, exist_ok=True)
     tar = shutil.which("tar")
     if not tar:
@@ -109,8 +123,9 @@ def main() -> int:
             return 1
         print(f"  {p} ({p.stat().st_size} bytes, sha256:{sha256_hex(p)[:16]})")
 
-    print("\nReady. Boot it with:  cargo run -- boot-android --guest bliss")
-    print("or for Phase 4:       cargo run -- fgo-test --guest bliss")
+    guest = "bliss" if args.version == "15" else "bliss16"
+    print(f"\nReady. Boot it with:  cargo run -- boot-android --guest {guest}")
+    print(f"or for Phase 4:       cargo run -- fgo-test --guest {guest}")
     return 0
 
 
