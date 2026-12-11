@@ -136,6 +136,12 @@ disclaimer → CONNECTING → cache-clear/data-update dialogs, no crashes,
 (software emulation of an already-translated workload), so classification
 needs long runs (`--rounds` in the dozens; late-phase taps alternate
 centre / data-update START button so late dialogs still get tapped).
+To avoid paying the cold-boot cost every run, a booted guest can be
+snapshotted (`--snapshot-after-boot <tag>`, internal qcow2 `savevm`,
+5.81 GiB VM state) and restored with `--loadvm <tag>`: measured restore
+`waited 26s` to `boot_completed=1` vs ~3 min cold. Restore reverts the
+disk to the snapshot point, so post-snapshot installs/downloads are
+redone — the snapshot saves boot time, not game progress.
 
 ### Attempted and discarded
 
@@ -183,6 +189,12 @@ cargo run -- fgo-test --guest bliss --rounds 6 --window  # --window: interactive
 # Phase 4 results); the known-working form is TCG, which is slow, so allow
 # many rounds:
 cargo run -- fgo-test --guest bliss16 --apk-dir images/fgo/arm64_v8a --accel tcg --cpu max --rounds 30
+# Snapshot a booted guest, then restore it instead of cold-booting
+# (measured on Bliss 16/TCG: restore waited 26s vs ~3 min cold boot;
+# snapshot VM state 5.81 GiB on the data qcow2. Same accel/cpu/smp/memory
+# required; restore reverts the disk, so installs/downloads are redone):
+cargo run -- boot-android --guest bliss16 --accel tcg --cpu max --memory 8192 --smp 4 --timeout 900 --snapshot-after-boot bliss16-tcg-max-smp4-8192
+cargo run -- boot-android --guest bliss16 --accel tcg --cpu max --memory 8192 --smp 4 --timeout 300 --loadvm bliss16-tcg-max-smp4-8192
 cargo test                    # unit tests (accel selection, QEMU args)
 ```
 

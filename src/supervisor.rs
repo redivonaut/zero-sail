@@ -51,6 +51,15 @@ pub struct QemuConfig {
     /// that parse it (observed: FGO/CRIWARE); a silent-backend device
     /// gives the guest HAL an output to enumerate.
     pub audio_device: Option<String>,
+    /// Internal qcow2 VM snapshot to restore at startup (-loadvm <tag>):
+    /// restores RAM+device+disk state captured by save_snapshot. The
+    /// accel/cpu/smp/memory/machine tuple must match the capture run.
+    pub loadvm: Option<String>,
+    /// If set, capture an internal VM snapshot under this tag once the
+    /// guest has booted and settled (see AndroidSession::save_snapshot).
+    /// NOTE: restoring reverts the disk too — work done after the
+    /// snapshot point (installs, downloads) is discarded on restore.
+    pub snapshot_after_boot: Option<String>,
 }
 
 impl Default for QemuConfig {
@@ -74,6 +83,8 @@ impl Default for QemuConfig {
             adb_hostfwd_port: None,
             net_device: None,
             audio_device: None,
+            loadvm: None,
+            snapshot_after_boot: None,
         }
     }
 }
@@ -110,6 +121,10 @@ impl QemuConfig {
         if let Some(append) = &self.append {
             args.push("-append".to_string());
             args.push(append.clone());
+        }
+        if let Some(tag) = &self.loadvm {
+            args.push("-loadvm".to_string());
+            args.push(tag.clone());
         }
         if let Some(port) = self.serial_socket_port {
             args.push("-chardev".to_string());
@@ -279,6 +294,13 @@ impl QmpClient {
             return Err(format!("expected QMP greeting, got {}", client.greeting).into());
         }
         Ok(client)
+    }
+
+    /// Raise/lower the socket timeouts (e.g. savevm can take minutes
+    /// writing a multi-GiB VM state; the connect default is 10 s).
+    pub fn set_read_timeout(&mut self, timeout: Duration) {
+        let _ = self.writer.set_read_timeout(Some(timeout));
+        let _ = self.reader.get_ref().set_read_timeout(Some(timeout));
     }
 
     fn read_message(&mut self) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
@@ -683,6 +705,15 @@ fn qemu_img_path(qemu_binary: &Path) -> PathBuf {
         .map(|p| p.join(img_name))
         .filter(|p| p.exists())
         .unwrap_or_else(|| PathBuf::from(img_name))
+}
+
+/// True iff `qemu-img snapshot -l <disk>` lists a snapshot named `tag`.
+fn disk_has_snapshot(qemu_binary: &Path, disk: &Path, tag: &str) -> bool {
+    let mut cmd = Command::new(qemu_img_path(qemu_binary));
+    cmd.args(["snapshot", "-l"]).arg(disk);
+    run_with_timeout(&mut cmd, Duration::from_secs(30))
+        .map(|(_status, out)| out.split_whitespace().any(|w| w == tag) || out.contains(tag))
+        .unwrap_or(false)
 }
 
 /// Create a fresh qcow2 disk image with qemu-img (sibling of the QEMU binary
@@ -1181,6 +1212,23 @@ impl AndroidSession {
                 "data disk: {} (16G qcow2, created if absent)",
                 disk.display()
             ));
+            // Restoring a snapshot that does not exist would make QEMU
+            // exit immediately; fail fast with a useful message instead.
+            if let Some(tag) = cfg.loadvm.as_deref() {
+                if disk_has_snapshot(&info.path, &disk, tag) {
+                    steps.push(format!(
+                        "snapshot '{tag}' found on {}; restoring it instead of cold-booting",
+                        disk.display()
+                    ));
+                } else {
+                    return Err(format!(
+                        "{}\nloadvm snapshot '{tag}' not found on {} (capture one first with --snapshot-after-boot {tag} on the same guest/accel/cpu/smp/memory config)",
+                        steps.join("\n"),
+                        disk.display()
+                    )
+                    .into());
+                }
+            }
             // Persistent /data (DATA= on the kernel cmdline): Android-x86's
             // initrd mounts the DATA= device verbatim and never formats, so
             // a blank disk must be partitioned+ext4-formatted first (one-shot
@@ -1518,6 +1566,43 @@ impl AndroidSession {
         }
     }
 
+    /// Capture an internal VM snapshot (`savevm <tag>` via HMP over QMP):
+    /// RAM+device+disk state, restore later with -loadvm. HMP is used
+    /// because proper QMP snapshot-save is an async job needing blockdev
+    /// node names (our -drive sets none) — acceptable for a prototype.
+    /// savevm pauses the guest while writing state (seconds to tens of
+    /// seconds for multi-GiB touched RAM), hence the long read timeout.
+    /// Returns a human-readable result line for the report.
+    pub fn save_snapshot(&mut self, tag: &str) -> String {
+        if let Ok(Some(_status)) = self.child.try_wait() {
+            return "not saved (QEMU not running)".to_string();
+        }
+        let Ok(mut qmp) = QmpClient::connect(self.cfg.qmp_port, &mut self.child) else {
+            return "not saved (QMP connect failed)".to_string();
+        };
+        let _ = qmp.execute("qmp_capabilities");
+        qmp.set_read_timeout(Duration::from_secs(300));
+        match qmp.execute_with_args(
+            "human-monitor-command",
+            serde_json::json!({"command-line": format!("savevm {tag}")}),
+        ) {
+            Ok(ret) => format!("saved snapshot '{tag}' (QMP returned {ret})"),
+            Err(e) => format!("savevm '{tag}' failed: {e}"),
+        }
+    }
+
+    /// If --snapshot-after-boot was configured, let the just-booted guest
+    /// settle briefly (boot anim/PackageManager churn) and capture the
+    /// snapshot. No-op otherwise. Callers gate on boot success.
+    pub fn maybe_save_snapshot_after_boot(&mut self) {
+        let Some(tag) = self.cfg.snapshot_after_boot.clone() else {
+            return;
+        };
+        self.wait_seconds(Duration::from_secs(20));
+        let msg = self.save_snapshot(&tag);
+        self.steps.push(format!("snapshot-after-boot '{tag}': {msg}"));
+    }
+
     /// Graceful-ish shutdown: ACPI powerdown, then QMP quit, then kill.
     pub fn shutdown(&mut self) -> Option<std::process::ExitStatus> {
         let mut exited = wait_for_exit(&mut self.child, Duration::from_secs(1));
@@ -1569,6 +1654,9 @@ pub fn run_android_boot(
     let mut session = AndroidSession::spawn(cfg)?;
     session.wait_boot_completed(timeout);
     let elapsed = session.start.elapsed().as_secs();
+    if session.boot_completed {
+        session.maybe_save_snapshot_after_boot();
+    }
 
     if session.serial_diag_sent {
         session.steps.push(
@@ -1786,6 +1874,11 @@ pub fn run_fgo_test(
     if let Some(u) = s.adb_shell("id -u", Duration::from_secs(10)) {
         s.steps.push(format!("adb uid after root attempt: {}", u.trim()));
     }
+    // Optional snapshot point: booted + settled, before install. Restoring
+    // later reverts the disk to here, so installs/downloads are redone —
+    // that trade (reinstall cost vs saved boot) is what the prototype
+    // measures.
+    s.maybe_save_snapshot_after_boot();
 
     // --- Houdini translator (must be in place before ARM .so loads) -------
     // Push while the install below runs; the guest nativebridge service
@@ -2560,6 +2653,7 @@ mod tests {
         assert!(!plain.contains("-cdrom"), "args: {plain}");
         assert!(!plain.contains("-drive"), "args: {plain}");
         assert!(!plain.contains("-netdev"), "args: {plain}");
+        assert!(!plain.contains("-loadvm"), "args: {plain}");
     }
 
     #[test]
@@ -2602,6 +2696,21 @@ mod tests {
         );
         assert!(joined.contains("-serial chardev:ser0"), "args: {joined}");
         assert!(!joined.contains("file:images/android-boot.log"), "args: {joined}");
+    }
+
+    #[test]
+    fn args_include_loadvm_when_configured() {
+        let cfg = QemuConfig {
+            loadvm: Some("bliss16-tcg-max-smp4-8192".to_string()),
+            // snapshot_after_boot is a supervisor-side hook, not a QEMU arg.
+            snapshot_after_boot: Some("bliss16-tcg-max-smp4-8192".to_string()),
+            ..QemuConfig::default()
+        };
+        let joined = cfg.build_args().join(" ");
+        assert!(
+            joined.contains("-loadvm bliss16-tcg-max-smp4-8192"),
+            "args: {joined}"
+        );
     }
 
     #[test]
