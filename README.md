@@ -273,6 +273,8 @@ cargo test                    # unit tests (accel selection, QEMU args)
 - [Troubleshooting](docs/troubleshooting.md) — recorded failure signatures as symptom → cause → fix/diagnostic.
 - [Development](docs/development.md) — build/test/run commands, repo layout, environment variables, `images/` policy, and code-style notes.
 - [User guide](docs/user-guide.md) — clean-Windows first run: prerequisites, guest prep, first boot, your own splits, screens and timings you will see.
+- [Packaging](docs/packaging.md) — Phase 5 decision-ready analysis: portable zip vs installer vs winget, recommended zip layout, first-run preflight gaps, and the release checklist (planned, not implemented).
+- [Optimization](docs/optimization.md) — single-variable boot/load experiment runbook (cold-boot matrix, winner-takes-all Phase 2), measured baselines, and the boot-watcher tool.
 - [Diagnostics](docs/diagnostics.md) — automatic `fgo-test` captures, manual adb captures, in-guest tool builds, frame-file naming, and QMP notes.
 - [FAQ](docs/faq.md) — honest answers and known limitations (login/save status, TCG speed, downloads, audio, missing hardware).
 - [Changelog](CHANGELOG.md) — milestone log grouped by theme under Unreleased; no tagged releases yet.

@@ -255,6 +255,90 @@ multi-GiB state). Only connect between supervisor operations, keep
 the external session short-lived, and disconnect promptly; never
 race a supervisor screendump you can see landing in `fgo-test/`.
 
+## Measuring FPS (and why gfxinfo lies here)
+
+The short version of the caveat is in
+[gfxinfo and frame-time readings](#gfxinfo-and-frame-time-readings)
+above; here is the measured form of it, plus the repeatable
+alternative. On 2026-12-11, on the Bliss 16 TCG run at the
+title/LOADING screens, `dumpsys gfxinfo` reported only **5 frames**
+in its window (**median 1000 ms** frame time, GPU 1 ms) on a
+`ViewRootImpl` with `visibility=0`. That surface undercounts
+Unity's own surface, so gfxinfo alone is **not** a reliable FPS
+number for this game: it can report a near-zero submission count
+for a window whose screen (see below) visibly animates.
+
+### Frame-hash burst (`scripts/measure-fps.py`)
+
+```bash
+python scripts/measure-fps.py --seconds 30 --interval 0.25
+```
+
+Defaults: `--port 4444`, `--seconds 30`, `--interval 0.25`,
+`--out images/fps-burst`. The script (stdlib-only) holds one QMP
+connection to `127.0.0.1:<port>` for the burst, negotiates
+`qmp_capabilities`, then repeatedly issues `screendump` (PNG
+first, PPM fallback — the supervisor's pattern) at `--interval`
+for the window. It never sends a QMP quit/shutdown command; it
+disconnects when done. Because the connection is held for the
+whole burst, run it between supervisor operations, per the
+[QMP notes](#qmp-notes) above — not while a supervisor
+screendump or snapshot is expected to land. Each frame is saved
+as `frame-<index>-<timestamp>-t<elapsed>s.png` (`.ppm` on the
+fallback path) and hashed with SHA-256 over its raw bytes; a
+per-frame line reports whether the hash changed from the
+previous frame and how long that dump took.
+
+The closing summary block (pasteable into docs/PRs) reports:
+
+- **frames captured**, **distinct hashes**, and the
+  **distinct-frame ratio** (distinct / frames captured);
+- **frames differing from previous** (changed consecutive pairs);
+- **elapsed** (first dump start to last dump end), the
+  **screendump time total** (mean/min/max per dump), **elapsed
+  excluding screendump time** (elapsed minus that total), and the
+  **effective sampling rate** (frames / elapsed);
+- **estimated animated FPS** = distinct hashes / elapsed, plus
+  the same figure excluding screendump time, and a
+  **consecutive-change FPS**.
+
+How to read it:
+
+- The distinct-frame FPS is an **upper bound**, not a
+  renderer-reported number: every distinct sampled frame is
+  counted as if it were a newly rendered frame. It is also
+  sampling-capped at 1/interval (~4 samples/s at the default
+  0.25 s), so a distinct-frame ratio near 1.000 means the
+  measurement saturated — shorten `--interval` and rerun before
+  comparing.
+- Identical consecutive hashes are ambiguous: they may mean a
+  static scene, or rendering slower than the sampling interval
+  (sub-frame-rate). This method cannot tell those apart.
+- A screendump pauses/occupies the guest briefly and takes time
+  itself, which is why per-dump durations are recorded. The
+  headline FPS uses wall-clock elapsed; the
+  excluding-screendump-time figure subtracts the summed dump
+  durations, but only part of a dump may pause the guest, so
+  treat that subtraction as an approximation.
+- Valid targets are animated screens: the title screen (drifting
+  diamond particles over a cloud background) and login, if
+  reached. Static screens under-read — the LOADING spinner has
+  only a few states, and the opening disclaimer is static — so a
+  near-zero estimate there says nothing about rendering speed.
+
+### What to expect
+
+Set expectations from the stack, not from the number: Bliss 16's
+arm64 workload is translated by `ndk_translation` and then
+emulated by TCG (QEMU software emulation), so **60 fps is not a
+target** (see [faq.md](faq.md#why-is-tcg-so-slow-what-fps-should-i-expect)).
+Compare configurations relatively — same screen, window,
+interval, and guest configuration — by distinct-FPS/distinct
+ratio together with LOADING minutes (how long loading takes),
+not by absolute FPS. A config that doubles the distinct-frame
+rate and halves LOADING time is a real improvement even if both
+absolute numbers are far from 60.
+
 ## See also
 
 - [Troubleshooting](troubleshooting.md) — symptom → cause → fix/diagnostic.
