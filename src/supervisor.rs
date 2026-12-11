@@ -549,33 +549,66 @@ pub fn run_linux_boot(
 
 /// Run a command capturing combined output, killing it after `timeout`.
 /// Returns (exit status, stdout+stderr) or None if it timed out / failed to start.
+/// Output goes to temp files (not pipes) so a chatty child (e.g. `logcat -d`)
+/// can't deadlock on a full pipe buffer while we poll try_wait.
 fn run_with_timeout(
     cmd: &mut Command,
     timeout: Duration,
 ) -> Option<(std::process::ExitStatus, String)> {
-    cmd.stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let out_path = std::env::temp_dir().join(format!(
+        "zero-sail-cmd-{}-{stamp}.out",
+        std::process::id()
+    ));
+    let err_path = out_path.with_extension("err");
+    let out_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&out_path)
+        .ok()?;
+    let err_file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&err_path)
+        .ok()?;
+    cmd.stdout(out_file).stderr(err_file);
     let mut child = cmd.spawn().ok()?;
     let deadline = Instant::now() + timeout;
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_status)) => {
-                let out = child.wait_with_output().ok()?;
-                let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-                text.push_str(&String::from_utf8_lossy(&out.stderr));
-                return Some((out.status, text));
-            }
+            Ok(Some(status)) => break status,
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = std::fs::remove_file(&out_path);
+                    let _ = std::fs::remove_file(&err_path);
                     return None;
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
-            Err(_) => return None,
+            Err(_) => {
+                let _ = std::fs::remove_file(&out_path);
+                let _ = std::fs::remove_file(&err_path);
+                return None;
+            }
         }
+    };
+    let _ = child.wait();
+    let mut text = std::fs::read(&out_path)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    if let Ok(b) = std::fs::read(&err_path) {
+        text.push_str(&String::from_utf8_lossy(&b));
     }
+    let _ = std::fs::remove_file(&out_path);
+    let _ = std::fs::remove_file(&err_path);
+    Some((status, text))
 }
 
 /// Locate adb: $ZERO_SAIL_ADB (or legacy $FGO_EMU_ADB), then PATH, then the
@@ -816,6 +849,310 @@ fn serial_housekeeping(
     false
 }
 
+/// A running Android guest session: QEMU child + serial link + adb handle.
+/// Shared by `boot-android` (boot verification) and `fgo-test` (Phase 4).
+pub struct AndroidSession {
+    cfg: QemuConfig,
+    child: Child,
+    serial_link: Option<SerialLink>,
+    serial_diag_sent: bool,
+    last_diag_sent: Option<Instant>,
+    diag_announced: bool,
+    adb: Option<PathBuf>,
+    adb_addr: String,
+    steps: Vec<String>,
+    serial_log: PathBuf,
+    start: Instant,
+    boot_completed: bool,
+    last_prop: String,
+    release: String,
+    model: String,
+}
+
+impl AndroidSession {
+    /// Validate inputs, ensure the data disk exists, spawn QEMU, and connect
+    /// the serial socket (if configured).
+    pub fn spawn(cfg: &QemuConfig) -> Result<Self, Box<dyn std::error::Error>> {
+        for (label, path) in [
+            ("kernel", cfg.kernel.as_ref()),
+            ("initrd", cfg.initrd.as_ref()),
+            ("cdrom ISO", cfg.cdrom.as_ref()),
+        ] {
+            match path {
+                Some(p) if p.exists() => {}
+                Some(p) => {
+                    return Err(format!(
+                        "{label} not found: {} (prepare it with: python scripts/prepare-android.py)",
+                        p.display()
+                    )
+                    .into())
+                }
+                None => return Err(format!("Android boot requires a {label} path").into()),
+            }
+        }
+
+        let mut cfg = cfg.clone();
+        if cfg.serial_log.is_none() {
+            cfg.serial_log = Some(PathBuf::from("images/android-boot.log"));
+        }
+        let serial_log = cfg.serial_log.clone().unwrap();
+        if let Some(parent) = serial_log.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let _ = std::fs::remove_file(&serial_log);
+
+        let info = locate_qemu()
+            .ok_or("qemu-system-x86_64 not found (see `check-qemu` for install hints)")?;
+        let mut steps = vec![format!(
+            "launching {} (-accel {}, -m {} MiB, -smp {}, cpu {}, machine {})",
+            info.path.display(),
+            cfg.accel,
+            cfg.memory_mb,
+            cfg.smp,
+            cfg.cpu.as_deref().unwrap_or("default"),
+            cfg.machine.as_deref().unwrap_or("default")
+        )];
+
+        if let Some(disk) = cfg.disk.clone() {
+            ensure_qcow2(&info.path, &disk, "16G")?;
+            steps.push(format!(
+                "data disk: {} (16G qcow2, created if absent)",
+                disk.display()
+            ));
+        }
+
+        let mut child = spawn_qemu(&info.path, &cfg)?;
+        // Optional bidirectional serial link (socket mode): mirror to the log
+        // file ourselves since QEMU isn't writing it in this mode.
+        let serial_link: Option<SerialLink> = match cfg.serial_socket_port {
+            Some(port) => SerialLink::connect(port, &mut child, &serial_log),
+            None => None,
+        };
+        if cfg.serial_socket_port.is_some() && serial_link.is_none() {
+            steps.push(
+                "WARNING: could not connect to serial socket; serial log may be empty"
+                    .to_string(),
+            );
+        }
+
+        let adb_addr = format!("127.0.0.1:{}", cfg.adb_hostfwd_port.unwrap_or(5555));
+        Ok(Self {
+            cfg,
+            child,
+            serial_link,
+            serial_diag_sent: false,
+            last_diag_sent: None,
+            diag_announced: false,
+            adb: locate_adb(),
+            adb_addr,
+            steps,
+            serial_log,
+            start: Instant::now(),
+            boot_completed: false,
+            last_prop: String::new(),
+            release: String::new(),
+            model: String::new(),
+        })
+    }
+
+    /// Drain the serial socket and (re)send the network/adbd setup commands
+    /// when the guest console prompt is present (first time + every 60 s).
+    fn pump_serial(&mut self) {
+        let allow_diag = self
+            .last_diag_sent
+            .map(|t| t.elapsed() > Duration::from_secs(60))
+            .unwrap_or(true);
+        if serial_housekeeping(&mut self.serial_link, &mut self.serial_diag_sent, allow_diag) {
+            self.last_diag_sent = Some(Instant::now());
+            if !self.diag_announced {
+                self.steps.push(
+                    "serial console prompt seen; typed diagnostic/adbd commands".to_string(),
+                );
+                self.diag_announced = true;
+            }
+        }
+    }
+
+    /// Poll adb for sys.boot_completed until `timeout` or QEMU exits.
+    /// Android-x86 silences printk in normal mode, so adb (once the serial
+    /// setup has addressed the NIC and started adbd on TCP) is the signal.
+    pub fn wait_boot_completed(&mut self, timeout: Duration) -> bool {
+        let deadline = self.start + timeout;
+        let adb_bin = self.adb.clone();
+        if let Some(adb_bin) = &adb_bin {
+            let mut next_attempt = self.start + Duration::from_secs(15);
+            while Instant::now() < deadline {
+                self.pump_serial();
+                if let Ok(Some(status)) = self.child.try_wait() {
+                    self.steps.push(format!("QEMU exited early ({status})"));
+                    break;
+                }
+                if Instant::now() >= next_attempt {
+                    let _ = adb_run(
+                        adb_bin,
+                        &["connect", &self.adb_addr],
+                        Duration::from_secs(5),
+                    );
+                    if let Some(prop) = adb_run(
+                        adb_bin,
+                        &["-s", &self.adb_addr, "shell", "getprop", "sys.boot_completed"],
+                        Duration::from_secs(5),
+                    ) {
+                        self.last_prop = prop.trim().to_string();
+                        if self.last_prop == "1" {
+                            self.boot_completed = true;
+                            self.release = adb_run(
+                                adb_bin,
+                                &[
+                                    "-s",
+                                    &self.adb_addr,
+                                    "shell",
+                                    "getprop",
+                                    "ro.build.version.release",
+                                ],
+                                Duration::from_secs(5),
+                            )
+                            .map(|s| s.trim().to_string())
+                            .unwrap_or_default();
+                            self.model = adb_run(
+                                adb_bin,
+                                &["-s", &self.adb_addr, "shell", "getprop", "ro.product.model"],
+                                Duration::from_secs(5),
+                            )
+                            .map(|s| s.trim().to_string())
+                            .unwrap_or_default();
+                            break;
+                        }
+                    }
+                    next_attempt = Instant::now() + Duration::from_secs(10);
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        } else {
+            self.steps.push(
+                "WARNING: adb not found; cannot poll boot_completed (install platform-tools)"
+                    .to_string(),
+            );
+            while Instant::now() < deadline {
+                self.pump_serial();
+                if let Ok(Some(status)) = self.child.try_wait() {
+                    self.steps.push(format!("QEMU exited early ({status})"));
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        }
+        self.boot_completed
+    }
+
+    /// Sleep for `dur`, draining serial (and re-sending setup commands on the
+    /// 60 s cadence) so guest networking stays repaired during long waits.
+    pub fn wait_seconds(&mut self, dur: Duration) {
+        let deadline = Instant::now() + dur;
+        while Instant::now() < deadline {
+            self.pump_serial();
+            if let Ok(Some(_status)) = self.child.try_wait() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
+    /// Run adb without a device selector (connect/devices).
+    pub fn adb_raw(&self, args: &[&str], timeout: Duration) -> Option<String> {
+        self.adb
+            .as_ref()
+            .and_then(|bin| adb_run(bin, args, timeout))
+    }
+
+    /// Run adb scoped to this guest (`-s 127.0.0.1:<port>`).
+    pub fn adb_device(&self, args: &[&str], timeout: Duration) -> Option<String> {
+        let mut full: Vec<&str> = vec!["-s", &self.adb_addr];
+        full.extend_from_slice(args);
+        self.adb_raw(&full, timeout)
+    }
+
+    /// Run a shell command string inside the guest via adb.
+    pub fn adb_shell(&self, command: &str, timeout: Duration) -> Option<String> {
+        self.adb_device(&["shell", command], timeout)
+    }
+
+    /// QMP screendump (PNG preferred, PPM fallback). Returns a human-readable
+    /// result line for the report.
+    pub fn screendump(&mut self, path: &Path) -> String {
+        if let Ok(Some(_status)) = self.child.try_wait() {
+            return "not captured (QEMU not running)".to_string();
+        }
+        let Ok(mut qmp) = QmpClient::connect(self.cfg.qmp_port, &mut self.child) else {
+            return "not captured (QMP connect failed)".to_string();
+        };
+        let _ = qmp.execute("qmp_capabilities");
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join(path)
+        };
+        if let Some(parent) = abs.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match qmp.execute_with_args(
+            "screendump",
+            serde_json::json!({"filename": abs.display().to_string(), "format": "png"}),
+        ) {
+            Ok(_) => format!("{} ({} bytes)", abs.display(), size_of(&abs)),
+            Err(e) => {
+                let ppm = abs.with_extension("ppm");
+                match qmp.execute_with_args(
+                    "screendump",
+                    serde_json::json!({"filename": ppm.display().to_string(), "format": "ppm"}),
+                ) {
+                    Ok(_) => format!("{} ({} bytes, PPM)", ppm.display(), size_of(&ppm)),
+                    Err(e2) => format!("failed: {e} / {e2}"),
+                }
+            }
+        }
+    }
+
+    /// Graceful-ish shutdown: ACPI powerdown, then QMP quit, then kill.
+    pub fn shutdown(&mut self) -> Option<std::process::ExitStatus> {
+        let mut exited = wait_for_exit(&mut self.child, Duration::from_secs(1));
+        if exited.is_none() {
+            if let Ok(mut qmp) = QmpClient::connect(self.cfg.qmp_port, &mut self.child) {
+                let _ = qmp.execute("qmp_capabilities");
+                let _ = qmp.execute("system_powerdown");
+            }
+            exited = wait_for_exit(&mut self.child, Duration::from_secs(10));
+        }
+        if exited.is_none() {
+            let cfg = self.cfg.clone();
+            let _ = try_qmp_quit(&cfg, &mut self.child);
+            exited = wait_for_exit(&mut self.child, Duration::from_secs(5));
+        }
+        if exited.is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            self.steps
+                .push("killed QEMU (no clean shutdown)".to_string());
+        }
+        exited
+    }
+
+    /// Final serial drain, then the whole serial log as text.
+    pub fn serial_log_text(&mut self) -> String {
+        for _ in 0..3 {
+            if let Some(link) = self.serial_link.as_mut() {
+                link.drain();
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        read_log(&self.serial_log)
+    }
+}
+
 /// Phase 2b: boot the Android-x86 live image headlessly (direct -kernel
 /// boot; ISO attached as CD-ROM for system.sfs; blank IDE disk created on
 /// first run) and verify Android reached userspace by polling adb for
@@ -828,241 +1165,50 @@ pub fn run_android_boot(
     timeout: Duration,
     screendump: &Path,
 ) -> Result<String, Box<dyn std::error::Error>> {
-    for (label, path) in [
-        ("kernel", cfg.kernel.as_ref()),
-        ("initrd", cfg.initrd.as_ref()),
-        ("cdrom ISO", cfg.cdrom.as_ref()),
-    ] {
-        match path {
-            Some(p) if p.exists() => {}
-            Some(p) => {
-                return Err(format!(
-                    "{label} not found: {} (prepare it with: python scripts/prepare-android.py)",
-                    p.display()
-                )
-                .into())
-            }
-            None => return Err(format!("boot-android requires a {label} path").into()),
-        }
-    }
+    let mut session = AndroidSession::spawn(cfg)?;
+    session.wait_boot_completed(timeout);
+    let elapsed = session.start.elapsed().as_secs();
 
-    let mut cfg = cfg.clone();
-    if cfg.serial_log.is_none() {
-        cfg.serial_log = Some(PathBuf::from("images/android-boot.log"));
+    if session.serial_diag_sent {
+        session.steps.push(
+            "serial diagnostics were sent to the guest console shell (see serial log)"
+                .to_string(),
+        );
     }
-    let serial_log = cfg.serial_log.clone().unwrap();
-    if let Some(parent) = serial_log.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    let _ = std::fs::remove_file(&serial_log);
+    let screendump_info = session.screendump(screendump);
+    let adb_devices = session
+        .adb_raw(&["devices"], Duration::from_secs(5))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let exited = session.shutdown();
+    let log = session.serial_log_text();
 
-    let info = locate_qemu()
-        .ok_or("qemu-system-x86_64 not found (see `check-qemu` for install hints)")?;
-    let mut steps = vec![format!(
-        "launching {} (-accel {}, -m {} MiB, -smp {}, cpu {}, machine {})",
-        info.path.display(),
-        cfg.accel,
-        cfg.memory_mb,
-        cfg.smp,
-        cfg.cpu.as_deref().unwrap_or("default"),
-        cfg.machine.as_deref().unwrap_or("default")
-    )];
-
-    if let Some(disk) = cfg.disk.clone() {
-        ensure_qcow2(&info.path, &disk, "16G")?;
-        steps.push(format!("data disk: {} (16G qcow2, created if absent)", disk.display()));
-    }
-
-    let mut child = spawn_qemu(&info.path, &cfg)?;
-    // Optional bidirectional serial link (socket mode): mirror to the log
-    // file ourselves since QEMU isn't writing it in this mode.
-    let mut serial_link: Option<SerialLink> = match cfg.serial_socket_port {
-        Some(port) => SerialLink::connect(port, &mut child, &serial_log),
-        None => None,
-    };
-    if cfg.serial_socket_port.is_some() && serial_link.is_none() {
-        steps.push("WARNING: could not connect to serial socket; serial log may be empty".to_string());
-    }
-    let mut serial_diag_sent = false;
-    let mut last_diag_sent: Option<Instant> = None;
-    let mut diag_announced = false;
-    let start = Instant::now();
-    let deadline = start + timeout;
-
-    // Poll adb for sys.boot_completed; Android-x86 silences printk in
-    // normal mode, so adb (once Ethernet DHCP + adbd are up) is the signal.
-    let adb = locate_adb();
-    let adb_port = cfg.adb_hostfwd_port.unwrap_or(5555);
-    let adb_addr = format!("127.0.0.1:{adb_port}");
-    let mut boot_completed = false;
-    let mut release = String::new();
-    let mut model = String::new();
-    let mut last_prop = String::new();
-    if let Some(adb_bin) = &adb {
-        let mut next_attempt = start + Duration::from_secs(15);
-        while Instant::now() < deadline {
-            let allow_diag = last_diag_sent
-                .map(|t| t.elapsed() > Duration::from_secs(60))
-                .unwrap_or(true);
-            if serial_housekeeping(&mut serial_link, &mut serial_diag_sent, allow_diag) {
-                last_diag_sent = Some(Instant::now());
-                if !diag_announced {
-                    steps.push("serial console prompt seen; typed diagnostic/adbd commands".to_string());
-                    diag_announced = true;
-                }
-            }
-            if let Ok(Some(status)) = child.try_wait() {
-                steps.push(format!("QEMU exited early ({status})"));
-                break;
-            }
-            if Instant::now() >= next_attempt {
-                let _ = adb_run(adb_bin, &["connect", &adb_addr], Duration::from_secs(5));
-                if let Some(prop) = adb_run(
-                    adb_bin,
-                    &["-s", &adb_addr, "shell", "getprop", "sys.boot_completed"],
-                    Duration::from_secs(5),
-                ) {
-                    last_prop = prop.trim().to_string();
-                    if last_prop == "1" {
-                        boot_completed = true;
-                        release = adb_run(
-                            adb_bin,
-                            &["-s", &adb_addr, "shell", "getprop", "ro.build.version.release"],
-                            Duration::from_secs(5),
-                        )
-                        .map(|s| s.trim().to_string())
-                        .unwrap_or_default();
-                        model = adb_run(
-                            adb_bin,
-                            &["-s", &adb_addr, "shell", "getprop", "ro.product.model"],
-                            Duration::from_secs(5),
-                        )
-                        .map(|s| s.trim().to_string())
-                        .unwrap_or_default();
-                        break;
-                    }
-                }
-                next_attempt = Instant::now() + Duration::from_secs(10);
-            }
-            std::thread::sleep(Duration::from_millis(500));
-        }
-    } else {
-        steps.push("WARNING: adb not found; cannot poll boot_completed (install platform-tools)".to_string());
-        // Still give the guest the full window before screendump/shutdown.
-        while Instant::now() < deadline {
-            let allow_diag = last_diag_sent
-                .map(|t| t.elapsed() > Duration::from_secs(60))
-                .unwrap_or(true);
-            if serial_housekeeping(&mut serial_link, &mut serial_diag_sent, allow_diag) {
-                last_diag_sent = Some(Instant::now());
-                if !diag_announced {
-                    steps.push("serial console prompt seen; typed diagnostic/adbd commands".to_string());
-                    diag_announced = true;
-                }
-            }
-            if let Ok(Some(status)) = child.try_wait() {
-                steps.push(format!("QEMU exited early ({status})"));
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(500));
-        }
-    }
-    let elapsed = start.elapsed().as_secs();
-
-    // Final serial drain so command responses land in the log file.
-    for _ in 0..3 {
-        if let Some(link) = serial_link.as_mut() {
-            link.drain();
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    if serial_diag_sent {
-        steps.push("serial diagnostics were sent to the guest console shell (see serial log)".to_string());
-    }
-
-    // Screendump (PNG preferred, PPM fallback) + adb snapshot, before shutdown.
-    let mut screendump_info = "not captured (QEMU not running)".to_string();
-    let mut adb_devices = String::new();
-    if let Ok(None) = child.try_wait() {
-        if let Ok(mut qmp) = QmpClient::connect(cfg.qmp_port, &mut child) {
-            let _ = qmp.execute("qmp_capabilities");
-            let abs = if screendump.is_absolute() {
-                screendump.to_path_buf()
-            } else {
-                std::env::current_dir()
-                    .unwrap_or_else(|_| PathBuf::from("."))
-                    .join(screendump)
-            };
-            match qmp.execute_with_args(
-                "screendump",
-                serde_json::json!({"filename": abs.display().to_string(), "format": "png"}),
-            ) {
-                Ok(_) => {
-                    screendump_info = format!("{} ({} bytes)", abs.display(), size_of(&abs));
-                }
-                Err(e) => {
-                    let ppm = abs.with_extension("ppm");
-                    match qmp.execute_with_args(
-                        "screendump",
-                        serde_json::json!({"filename": ppm.display().to_string(), "format": "ppm"}),
-                    ) {
-                        Ok(_) => {
-                            screendump_info =
-                                format!("{} ({} bytes, PPM)", ppm.display(), size_of(&ppm));
-                        }
-                        Err(e2) => {
-                            screendump_info = format!("failed: {e} / {e2}");
-                        }
-                    }
-                }
-            }
-        }
-        if let Some(adb_bin) = &adb {
-            if let Some(out) = adb_run(adb_bin, &["devices"], Duration::from_secs(5)) {
-                adb_devices = out.trim().to_string();
-            }
-        }
-    }
-
-    // Shutdown: ACPI powerdown first, then QMP quit, then kill.
-    let mut exited = wait_for_exit(&mut child, Duration::from_secs(1));
-    if exited.is_none() {
-        if let Ok(mut qmp) = QmpClient::connect(cfg.qmp_port, &mut child) {
-            let _ = qmp.execute("qmp_capabilities");
-            let _ = qmp.execute("system_powerdown");
-        }
-        exited = wait_for_exit(&mut child, Duration::from_secs(10));
-    }
-    if exited.is_none() {
-        let _ = try_qmp_quit(&cfg, &mut child);
-        exited = wait_for_exit(&mut child, Duration::from_secs(5));
-    }
-    if exited.is_none() {
-        let _ = child.kill();
-        let _ = child.wait();
-        steps.push("killed QEMU (no clean shutdown)".to_string());
-    }
-
-    let log = read_log(&serial_log);
+    let mut steps = session.steps.clone();
     steps.push(format!(
         "waited {elapsed}s; sys.boot_completed='{}'{}",
-        last_prop,
-        if release.is_empty() {
+        session.last_prop,
+        if session.release.is_empty() {
             String::new()
         } else {
-            format!(" (Android {release}, {model})")
+            format!(" (Android {}, {})", session.release, session.model)
         }
     ));
     steps.push(format!("screendump: {screendump_info}"));
     if !adb_devices.is_empty() {
         steps.push(format!("adb devices:\n{adb_devices}"));
     }
-    steps.push(format!("serial log: {} ({} lines)", serial_log.display(), log.lines().count()));
+    steps.push(format!(
+        "serial log: {} ({} lines)",
+        session.serial_log.display(),
+        log.lines().count()
+    ));
     let highlights = boot_highlights(&log);
     if !highlights.is_empty() {
-        steps.push(format!("serial highlights (last {}):\n{}", highlights.len(), highlights.join("\n")));
+        steps.push(format!(
+            "serial highlights (last {}):\n{}",
+            highlights.len(),
+            highlights.join("\n")
+        ));
     }
     let tail = log_tail(&log, 10);
     if !tail.is_empty() {
@@ -1073,7 +1219,7 @@ pub fn run_android_boot(
         None => steps.push("QEMU did not exit".to_string()),
     }
 
-    if boot_completed {
+    if session.boot_completed {
         steps.push(
             "boot-android OK: Android booted (sys.boot_completed=1 over adb); Tier S reached"
                 .to_string(),
@@ -1085,12 +1231,225 @@ pub fn run_android_boot(
              See screendump/serial log above to classify (graphics? Ethernet/adbd? init failure?)",
             steps.join("\n"),
             timeout.as_secs(),
-            last_prop
+            session.last_prop
         )
         .into())
     }
 }
 
+/// Logcat lines worth surfacing for crash/launch classification.
+fn logcat_highlights(log: &str) -> Vec<String> {
+    const NEEDLES: &[&str] = &[
+        "Unity",
+        "aniplex",
+        "Fate",
+        "GRAND ORDER",
+        "AndroidRuntime",
+        "FATAL EXCEPTION",
+        "libnb",
+        "native.bridge",
+        "native_bridge",
+        "EGL",
+        "GLES",
+        "CRASH",
+        "tombstone",
+        "lowmemorykiller",
+        "ANR",
+        "Choreographer",
+        "artd",
+        "installd",
+        "PackageManager",
+    ];
+    let hits: Vec<String> = log
+        .lines()
+        .filter(|l| NEEDLES.iter().any(|n| l.contains(n)))
+        .map(|l| format!("  | {l}"))
+        .collect();
+    let start = hits.len().saturating_sub(60);
+    hits[start..].to_vec()
+}
+
+/// Phase 4 discrimination test: boot Android (live image), install the given
+/// APK splits with `adb install-multiple`, launch FGO via monkey, and
+/// classify the result (install failure / not launched / launched = Tier A)
+/// from foreground-activity dumps, screendumps, and logcat. The full logcat
+/// dump is saved next to the screendumps as `fgo-logcat.txt`.
+pub fn run_fgo_test(
+    cfg: &QemuConfig,
+    boot_timeout: Duration,
+    apk_paths: &[PathBuf],
+    screendump_dir: &Path,
+) -> Result<String, Box<dyn std::error::Error>> {
+    if apk_paths.is_empty() {
+        return Err("fgo-test requires at least one APK path".into());
+    }
+    for p in apk_paths {
+        if !p.exists() {
+            return Err(format!(
+                "APK not found: {} (extract the .xapk splits into a directory first)",
+                p.display()
+            )
+            .into());
+        }
+    }
+    std::fs::create_dir_all(screendump_dir)?;
+
+    let mut s = AndroidSession::spawn(cfg)?;
+    s.wait_boot_completed(boot_timeout);
+    if !s.boot_completed {
+        let sd = s.screendump(&screendump_dir.join("fgo-boot-fail.png"));
+        s.steps.push(format!("screendump: {sd}"));
+        let _ = s.shutdown();
+        let _ = s.serial_log_text();
+        return Err(format!(
+            "{}\nfgo-test ABORTED: Android did not reach sys.boot_completed=1 (last='{}')",
+            s.steps.join("\n"),
+            s.last_prop
+        )
+        .into());
+    }
+    if s.serial_diag_sent {
+        s.steps.push(
+            "serial diagnostics were sent to the guest console shell (see serial log)"
+                .to_string(),
+        );
+    }
+
+    // --- Install -----------------------------------------------------------
+    let apk_names: Vec<String> = apk_paths
+        .iter()
+        .map(|p| {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.display().to_string())
+        })
+        .collect();
+    let path_strs: Vec<String> = apk_paths
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    let mut install_args: Vec<&str> = vec!["install-multiple", "-r"];
+    install_args.extend(path_strs.iter().map(|s| s.as_str()));
+    let install_out = s
+        .adb_device(&install_args, Duration::from_secs(600))
+        .unwrap_or_else(|| "<adb install-multiple produced no output>".to_string());
+    let install_text = install_out.trim().to_string();
+    s.steps
+        .push(format!("adb install-multiple [{}]: {}", apk_names.join(", "), install_text));
+
+    let pm_path = s
+        .adb_shell("pm path com.aniplex.fategrandorder", Duration::from_secs(10))
+        .map(|o| o.trim().to_string())
+        .unwrap_or_default();
+    s.steps.push(format!("pm path: {pm_path}"));
+    let install_ok = install_text.contains("Success") && !pm_path.is_empty();
+
+    if let Some(info) = s.adb_shell(
+        "dumpsys package com.aniplex.fategrandorder | grep -iE 'primaryCpuAbi|secondaryCpuAbi|versionName|codePath|legacyNativeLibrary'",
+        Duration::from_secs(15),
+    ) {
+        let info = info.trim();
+        if !info.is_empty() {
+            s.steps.push(format!("package info:\n{info}"));
+        }
+    }
+
+    // Capture logcat (full dump to file + filtered highlights) at any exit.
+    // Returns the raw dump so callers can classify init failures from it.
+    let capture_logcat = |s: &mut AndroidSession| -> Option<String> {
+        let lc = s.adb_device(&["logcat", "-d", "-t", "800"], Duration::from_secs(60))?;
+        let path = screendump_dir.join("fgo-logcat.txt");
+        let _ = std::fs::write(&path, &lc);
+        let hits = logcat_highlights(&lc);
+        if !hits.is_empty() {
+            s.steps.push(format!(
+                "logcat highlights ({} shown, full dump {}):\n{}",
+                hits.len(),
+                path.display(),
+                hits.join("\n")
+            ));
+        } else {
+            s.steps
+                .push(format!("logcat: no highlighted lines (full dump {})", path.display()));
+        }
+        Some(lc)
+    };
+
+    if !install_ok {
+        let sd = s.screendump(&screendump_dir.join("fgo-install-fail.png"));
+        s.steps.push(format!("screendump: {sd}"));
+        let _ = capture_logcat(&mut s);
+        let _ = s.shutdown();
+        let _ = s.serial_log_text();
+        return Err(format!(
+            "{}\nfgo-test INSTALL FAILED (see install-multiple output above; NO_MATCHING_ABIS \
+             means this guest lacks the split's ABI/bridge)",
+            s.steps.join("\n")
+        )
+        .into());
+    }
+
+    // --- Launch ------------------------------------------------------------
+    let launch_out = s
+        .adb_shell(
+            "monkey -p com.aniplex.fategrandorder -c android.intent.category.LAUNCHER 1",
+            Duration::from_secs(30),
+        )
+        .map(|o| o.trim().to_string())
+        .unwrap_or_default();
+    s.steps.push(format!("launch (monkey): {launch_out}"));
+
+    s.wait_seconds(Duration::from_secs(20));
+    let sd1 = s.screendump(&screendump_dir.join("fgo-launch-20s.png"));
+    s.steps.push(format!("screendump@20s: {sd1}"));
+    let focus = s
+        .adb_shell(
+            "dumpsys window windows | grep -iE 'mCurrentFocus|mFocusedApp'",
+            Duration::from_secs(15),
+        )
+        .map(|o| o.trim().to_string())
+        .unwrap_or_default();
+    s.steps.push(format!("foreground: {focus}"));
+
+    s.wait_seconds(Duration::from_secs(25));
+    let sd2 = s.screendump(&screendump_dir.join("fgo-launch-45s.png"));
+    s.steps.push(format!("screendump@45s: {sd2}"));
+
+    let logcat_text = capture_logcat(&mut s);
+    let init_failed = logcat_text
+        .as_deref()
+        .map(|lc| lc.contains("UnsatisfiedLinkError") || lc.contains("Failed to load"))
+        .unwrap_or(false);
+    let exited = s.shutdown();
+    let _log = s.serial_log_text();
+    match exited {
+        Some(status) => s.steps.push(format!("QEMU exited ({status})")),
+        None => s.steps.push("QEMU did not exit".to_string()),
+    }
+
+    let launched = focus.contains("aniplex");
+    if launched && !init_failed {
+        s.steps.push(
+            "fgo-test OK: FGO installed and launched (foreground activity is FGO, no native-load failure in logcat); Tier A reached"
+                .to_string(),
+        );
+        Ok(s.steps.join("\n"))
+    } else if launched && init_failed {
+        Err(format!(
+            "{}\nfgo-test BLOCKED AT INIT: FGO activity launched (Tier A by the letter) but the game \
+             failed to initialize — native library load failure in logcat (see highlights above; \
+             typically the ARM bridge not engaging for a dlopen, e.g. 'unexpected e_machine')",
+            s.steps.join("\n")
+        )
+        .into())
+    } else {
+        Err(format!(
+            "{}\nfgo-test NOT LAUNCHED: FGO not in foreground after launch (see screendumps/logcat)",
+            s.steps.join("\n")
+        )
+        .into())
+    }
+}
 fn size_of(p: &Path) -> u64 {
     std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
 }

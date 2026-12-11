@@ -33,6 +33,16 @@ USAGE:
                              Defaults: images/android-x86/{kernel,initrd.img},
                              images/android-x86_64-9.0-r2.iso (prepare with
                              `python scripts/prepare-android.py`)
+  zero-sail fgo-test [--apk-dir DIR] [--timeout SECS] [--screendump-dir DIR]
+                             [--kernel P] [--initrd P] [--cdrom P] [--disk P]
+                             [--serial-log P] [--serial-port N] [--append S]
+                             [--adb-port N] [--net-device D] [--accel A]
+                             [--memory MB] [--smp N] [--cpu C] [--machine M]
+                             Phase 4 discrimination test: install the APK
+                             splits in DIR (extracted from the user's .xapk)
+                             with adb install-multiple, launch FGO, capture
+                             screendumps + logcat, classify the tier.
+                             Default apk-dir: images/fgo/armeabi_v7a
   zero-sail help               This text
 
 With no subcommand, `probe` runs.
@@ -332,6 +342,153 @@ fn main() -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("boot-android FAILED: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "fgo-test" => {
+            let mut cfg = QemuConfig {
+                accel: probe::run().recommended_accel,
+                memory_mb: 8192,
+                smp: 4,
+                machine: Some("q35".to_string()),
+                // qemu64: host/max trip the WHPX XSAVE bug (see boot-android).
+                cpu: Some("qemu64".to_string()),
+                kernel: Some(PathBuf::from("images/android-x86/kernel")),
+                initrd: Some(PathBuf::from("images/android-x86/initrd.img")),
+                append: Some(
+                    "root=/dev/ram0 console=ttyS0,115200 loglevel=7 SETUPWIZARD=0".to_string(),
+                ),
+                serial_log: Some(PathBuf::from("images/android-boot.log")),
+                serial_socket_port: Some(7777),
+                cdrom: Some(PathBuf::from("images/android-x86_64-9.0-r2.iso")),
+                disk: Some(PathBuf::from("images/android-data.qcow2")),
+                adb_hostfwd_port: Some(5555),
+                net_device: Some("virtio-net-pci".to_string()),
+                ..QemuConfig::default()
+            };
+            cfg = parse_config_args(&args, cfg);
+            let mut timeout_secs: u64 = 180;
+            let mut apk_dir = PathBuf::from("images/fgo/armeabi_v7a");
+            let mut screendump_dir = PathBuf::from("images/fgo-test");
+            let mut i = 1;
+            while i < args.len() {
+                let next = args.get(i + 1);
+                match args[i].as_str() {
+                    "--timeout" => {
+                        if let Some(v) = next {
+                            timeout_secs = v.parse().unwrap_or(timeout_secs);
+                        }
+                        i += 1;
+                    }
+                    "--apk-dir" => {
+                        if let Some(v) = next {
+                            apk_dir = PathBuf::from(v);
+                        }
+                        i += 1;
+                    }
+                    "--screendump-dir" => {
+                        if let Some(v) = next {
+                            screendump_dir = PathBuf::from(v);
+                        }
+                        i += 1;
+                    }
+                    "--kernel" => {
+                        if let Some(v) = next {
+                            cfg.kernel = Some(PathBuf::from(v));
+                        }
+                        i += 1;
+                    }
+                    "--initrd" => {
+                        if let Some(v) = next {
+                            cfg.initrd = Some(PathBuf::from(v));
+                        }
+                        i += 1;
+                    }
+                    "--cdrom" => {
+                        if let Some(v) = next {
+                            cfg.cdrom = Some(PathBuf::from(v));
+                        }
+                        i += 1;
+                    }
+                    "--disk" => {
+                        if let Some(v) = next {
+                            cfg.disk = Some(PathBuf::from(v));
+                        }
+                        i += 1;
+                    }
+                    "--serial-log" => {
+                        if let Some(v) = next {
+                            cfg.serial_log = Some(PathBuf::from(v));
+                        }
+                        i += 1;
+                    }
+                    "--serial-port" => {
+                        if let Some(v) = next {
+                            cfg.serial_socket_port = v.parse().ok().filter(|p| *p != 0);
+                        }
+                        i += 1;
+                    }
+                    "--append" => {
+                        if let Some(v) = next {
+                            cfg.append = Some(v.clone());
+                        }
+                        i += 1;
+                    }
+                    "--adb-port" => {
+                        if let Some(v) = next {
+                            cfg.adb_hostfwd_port = v.parse().ok();
+                        }
+                        i += 1;
+                    }
+                    "--net-device" => {
+                        if let Some(v) = next {
+                            cfg.net_device = Some(v.clone());
+                        }
+                        i += 1;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            // Gather split APKs: base APK first, then config splits by name.
+            let mut apk_paths: Vec<PathBuf> = Vec::new();
+            match std::fs::read_dir(&apk_dir) {
+                Ok(entries) => {
+                    for e in entries.flatten() {
+                        let p = e.path();
+                        if p.extension().map(|x| x == "apk").unwrap_or(false) {
+                            apk_paths.push(p);
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("fgo-test FAILED: cannot read apk dir {}: {e}", apk_dir.display());
+                    return ExitCode::FAILURE;
+                }
+            }
+            apk_paths.sort_by(|a, b| {
+                let rank = |p: &PathBuf| {
+                    if p.file_name().map(|n| n == "com.aniplex.fategrandorder.apk").unwrap_or(false) {
+                        0
+                    } else {
+                        1
+                    }
+                };
+                rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
+            });
+            match supervisor::run_fgo_test(
+                &cfg,
+                std::time::Duration::from_secs(timeout_secs),
+                &apk_paths,
+                &screendump_dir,
+            ) {
+                Ok(summary) => {
+                    println!("{summary}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("fgo-test FAILED: {e}");
                     ExitCode::FAILURE
                 }
             }
