@@ -265,6 +265,10 @@ cargo test                    # unit tests (accel selection, QEMU args)
 - [Snapshots](docs/snapshots.md) — `--snapshot-after-boot` / `--loadvm` / `--snapshot-before-shutdown`: mechanics, tag rules, and restore trade-offs.
 - [Troubleshooting](docs/troubleshooting.md) — recorded failure signatures as symptom → cause → fix/diagnostic.
 - [Development](docs/development.md) — build/test/run commands, repo layout, environment variables, `images/` policy, and code-style notes.
+- [User guide](docs/user-guide.md) — clean-Windows first run: prerequisites, guest prep, first boot, your own splits, screens and timings you will see.
+- [Diagnostics](docs/diagnostics.md) — automatic `fgo-test` captures, manual adb captures, in-guest tool builds, frame-file naming, and QMP notes.
+- [FAQ](docs/faq.md) — honest answers and known limitations (login/save status, TCG speed, downloads, audio, missing hardware).
+- [Changelog](CHANGELOG.md) — milestone log grouped by theme under Unreleased; no tagged releases yet.
 
 ## Rank scale (what "done" means for research)
 

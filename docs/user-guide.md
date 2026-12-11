@@ -1,0 +1,261 @@
+# User guide
+
+A clean-Windows first run: install the prerequisites, prepare one guest
+image, boot it once, then run `fgo-test` with your own FGO splits.
+Result evidence, blockers and the rank scale live in the
+[README](../README.md) — see
+[Phase 4 results](../README.md#phase-4-results-so-far) — and this page
+links there instead of restating them. Build/test commands and repo
+layout are in [development.md](development.md); failure signatures are
+in [troubleshooting.md](troubleshooting.md).
+
+Rank terms below follow the [README rank scale](../README.md#rank-scale-what-done-means-for-research):
+**S** Android boots, **A** FGO launches, **C** asset download
+progresses, **B** title renders, **D** login reached. No guest has
+reached Rank B or Rank D yet; title/login classification is still in
+progress.
+
+## 1. Install prerequisites
+
+### QEMU
+
+Install QEMU so that `qemu-system-x86_64` is on PATH (or set
+`ZERO_SAIL_QEMU` to its path — see
+[development.md](development.md#environment-variables)).
+
+On Windows, via WinGet:
+
+```powershell
+winget install -e --id SoftwareFreedomConservancy.QEMU
+```
+
+That package id is the commonly published WinGet id for QEMU
+(verified against the WinGet package listing for
+`SoftwareFreedomConservancy.QEMU`). If WinGet is unavailable, use the
+QEMU download page named by `check-qemu` instead:
+<https://www.qemu.org/download/#windows> — after a manual install, add
+`C:\Program Files\qemu` to PATH, or set `ZERO_SAIL_QEMU`.
+
+### Android platform-tools (`adb`)
+
+```powershell
+winget install --id Google.PlatformTools -e
+```
+
+This matches what the supervisor expects: `locate_adb()` searches the
+WinGet package directory for a `Google.PlatformTools*` folder under
+`%LOCALAPPDATA%\Microsoft\WinGet\Packages\...\platform-tools\` (see
+[architecture.md](architecture.md#qemu-command-line-qemuconfigbuild_args)),
+in addition to PATH and `ZERO_SAIL_ADB`/`FGO_EMU_ADB`.
+
+### HypervisorPlatform (Windows WHPX)
+
+WHPX, QEMU's Windows hardware accelerator, needs the
+`HypervisorPlatform` optional feature. Check it in an elevated
+PowerShell (the command recorded in the
+[README prerequisites](../README.md#prerequisites-phase-1)):
+
+```powershell
+Get-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform
+```
+
+If it is not enabled, enable it from an elevated PowerShell:
+
+```powershell
+Enable-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform -All
+```
+
+This may need a reboot before WHPX works. TCG (software emulation)
+does not need this feature, but the plain `boot-android` fast path
+below expects the WHPX default.
+
+### Verify the install
+
+```bash
+cargo run -- probe        # OS/arch, virtualization, recommended accel
+cargo run -- check-qemu   # locate QEMU + version
+cargo run -- plan         # dry-run: print the QEMU command line
+```
+
+`probe` also tells you which accelerator a run will default to
+(`whpx` on Windows with virtualization; see
+[architecture.md](architecture.md#accelerators-srcprobers)).
+
+## 2. Prepare a guest image
+
+Run the prep script for the profile you want, once. Each downloads
+and extracts into `images/` (gitignored, never committed):
+
+```bash
+python scripts/prepare-linux-smoke.py   # tiny Linux guest; also the one-shot DATA= disk formatter
+python scripts/prepare-android.py       # Android-x86 9.0-r2 (default profile)
+python scripts/prepare-bliss.py         # Bliss 15.9.2 (Houdini bridge)
+python scripts/prepare-bliss.py --version 16   # Bliss 16.9.7 (ndk_translation)
+```
+
+Profiles, per-guest kernel/initrd/ISO/data-disk paths and accel/CPU
+constraints are tabulated in [guests.md](guests.md); prep-script
+details are in [guests.md prep scripts](guests.md#prep-scripts-host-side-into-images).
+On the first boot with a blank data disk, the supervisor runs the
+formatter guest automatically and later boots reuse the disk
+untouched (see
+[architecture.md persistent DATA disk](architecture.md#persistent-data-disk-and-the-formatter)).
+
+## 3. First boot only
+
+Prove the guest boots before involving the game:
+
+```bash
+cargo run -- boot-android                 # default: Android-x86 9.0-r2
+cargo run -- boot-android --guest bliss   # Bliss 15, if that is your profile
+```
+
+PASS is `sys.boot_completed=1` over adb (**Rank S**). Expected fast
+path: the default accelerator on Windows is WHPX (hardware
+virtualization), so this first boot should not need the long TCG
+timeouts below. No WHPX minute count is recorded in the README/docs,
+so none is promised here — wait for `boot_completed`, not for the
+screendump or the boot logo. A logo appearing does not mean adbd is
+reachable yet (see
+[troubleshooting.md, adb not ready](troubleshooting.md#adb-not-ready-during-long-tcg-boots-normal)).
+
+## 4. Put your FGO splits in place
+
+Zero Sail never downloads or bundles FGO splits; you supply your own.
+Extract your `.xapk` splits into a directory under `images/fgo/`,
+named by ABI, matching the paths the README examples use:
+
+```text
+images/fgo/armeabi_v7a/    (default --apk-dir for fgo-test)
+images/fgo/arm64_v8a/
+```
+
+Pick the directory that matches your guest's bridge (see
+[guests.md ARM bridges](guests.md#arm-bridges)): armeabi-v7a for
+Android-x86 9 and Bliss 15, arm64-v8a for Bliss 16.
+
+## 5. Run `fgo-test`
+
+```bash
+cargo run -- fgo-test
+# Bliss 15 (armeabi-v7a), interactive SDL window:
+cargo run -- fgo-test --guest bliss --rounds 6 --window
+# Bliss 16 (arm64-v8a) — known-working form is TCG, which is slow:
+cargo run -- fgo-test --guest bliss16 --apk-dir images/fgo/arm64_v8a --accel tcg --cpu max --rounds 30
+```
+
+Full command list is in [README Usage](../README.md#usage).
+`--rounds N` shortens/lengthens the late-observation phase (default
+8); slow TCG runs need many rounds. The supervisor installs the
+splits, launches the game, drives the opening screens with taps over
+adb, takes screendumps along the way, and captures logcat and smaps
+at the end — what it captures automatically is listed in
+[diagnostics.md](diagnostics.md#automatic-captures-in-fgo-test).
+
+## 6. What you will see
+
+Normal flow recorded in the README: Type-Moon logo → fiction
+disclaimer → CONNECTING → data-update dialog (1.37 GB) → title →
+login/tutorial. Where a run actually stops depends on the guest;
+see [Phase 4 results](../README.md#phase-4-results-so-far).
+
+### The SDL window
+
+With `--window`, an SDL window shows the guest display (the
+supervisor still drives taps itself, over adb). **Do not close the
+SDL window to stop a run**: closing it exits QEMU and can lose
+in-progress download state. The clean stop is the supervisor's own
+shutdown at the end of the run (see
+[Stopping cleanly](#9-stopping-cleanly-and-the-partial-download-warning)).
+
+### Lock screen
+
+Bliss guests boot to a lock screen (Android-x86 9 does not). The
+harness dismisses the keyguard after boot and again right before
+launch: `wm dismiss-keyguard`, MENU keyevent, then a swipe-up
+(`input swipe 512 720 512 250 400` at 1024×768). Snapshot-restored
+Bliss 16 guests need that swipe — dismiss/keyevent alone did not
+unlock there. Watch for the lock re-engaging during long installs;
+the pre-launch repeat handles it. Details:
+[troubleshooting.md, keyguard](troubleshooting.md#keyguard-lock-after-snapshot-restore).
+
+### Disclaimer and data-update dialog
+
+The fiction disclaimer is a static screen that advances on tap. The
+data-update dialog follows: its START button is on the **right**
+(the left button is Cancel); the harness taps it at about
+`(0.64, 0.71)` of the display in the drive sequence and on alternate
+late rounds, so a dialog that appears late on a slow guest is still
+tapped.
+
+### Download, LOADING, title and login
+
+After START, the game shows its download progress (a `%` screen) for
+the 1.37 GB data update, then a LOADING screen on the way to the
+title. Title and login are the unknowns: **no guest has reached
+Rank B (title rendered) or Rank D (login) yet**, and Bliss 16
+title/login classification is still under way under TCG. Treat any
+long LOADING screen as "not yet classified", not as a hang you need
+to fix — screendumps, logcat and smaps from the run are how it gets
+classified (see [diagnostics.md](diagnostics.md)).
+
+## 7. How long things take (measured, not promised)
+
+Only measured numbers recorded in the README/docs are listed, with
+their context. Label everything here circa/measured, not a promise:
+
+| Thing | Measured | Context |
+|---|---|---|
+| TCG cold boot to `sys.boot_completed=1` | ~3 min (adbd first answered at 2m10s; `boot_completed=1` by ≤3m14s) | Bliss 16 TCG cold boot, 2026-12-11 measurements |
+| Snapshot restore to `boot_completed=1` | 26 s (`waited 26s`) | Bliss 16 TCG restore vs ~3 min cold; same accel/cpu/smp/memory required — see [snapshots.md](snapshots.md#measured-numbers-bliss-16-tcg) |
+| TCG in-game download | roughly 2–5%/min | Measured on the Bliss 16 TCG run, 2026-12-11 — circa only, not a promise |
+| WHPX runs | native-speed (hardware virtualization) | No minute counts recorded in README/docs; none are claimed here |
+
+Snapshot restore reverts the disk to the snapshot point, so a
+boot snapshot saves boot time, not game progress — installs and
+downloads after that point are redone. See
+[snapshots.md](snapshots.md#what-restore-does-to-the-disk).
+
+## 8. Where outputs go
+
+Everything generated lands under `images/` (gitignored):
+
+- `images/fgo-test/` — `fgo-test` screendump frames (`fgo-launch-*`,
+  `fgo-drive-*`, `fgo-late-*`), `fgo-logcat.txt`, and the smaps/maps,
+  PC, strace and stall-snapshot captures when produced. Naming and
+  phases: [diagnostics.md frame naming](diagnostics.md#run-outputs-and-frame-file-naming).
+- `images/android-boot.log` — serial log, **overwritten each run**
+  (the previous run's log is removed at session start; the formatter
+  has its own `images/format-data.log`). Caveats:
+  [diagnostics.md serial log](diagnostics.md#serial-log-caveats).
+- `images/android-boot.png` — default screendump from `boot-android`.
+- Data disks, per profile: `images/android-data.qcow2`,
+  `images/bliss-data.qcow2`, `images/bliss16-data.qcow2` — see
+  [guests.md profile table](guests.md#profile-table). Completed
+  downloads persist on the profile's DATA disk across runs.
+
+## 9. Stopping cleanly and the partial-download warning
+
+Let the supervisor finish its rounds. Its shutdown is ordered:
+ACPI powerdown over QMP, then QMP `quit`, then kill as a last resort
+(see [architecture.md driving the guest](architecture.md#driving-the-guest)).
+Closing the SDL window, or otherwise killing QEMU mid-run, is not
+that clean stop.
+
+Partial downloads do not resume: in observed runs, an interrupted
+download **restarts from 0%** on the next attempt. A download that
+completed before a clean stop **does persist** on the DATA disk
+across later cold boots of the same profile — unless you restore an
+earlier snapshot, which reverts the disk to the snapshot point
+(see [snapshots.md](snapshots.md#what-restore-does-to-the-disk)).
+If you want a post-download checkpoint, `--snapshot-before-shutdown`
+captures one at the end of a run.
+
+## See also
+
+- [README Usage](../README.md#usage) — every command form.
+- [Guests](guests.md) — profiles, bridges, accel/CPU constraints.
+- [Snapshots](snapshots.md) — boot/restore/checkpoint flags.
+- [Troubleshooting](troubleshooting.md) — recorded failure signatures.
+- [Diagnostics](diagnostics.md) — captures, manual adb commands, in-guest tools.
+- [FAQ](faq.md) — limitations, including save/login status.
