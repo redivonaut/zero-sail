@@ -42,72 +42,118 @@ macOS (`hvf`) later. Not a finished product; see the tiers below.
       untouched — apps/settings/downloads now persist across runs.
 - [ ] **Phase 4 — FGO investigation** (`fgo-test`): install the user-supplied
       FGO splits, launch, classify from screendumps + logcat.
-      *Current result (armeabi-v7a bundle, v2.141.1):* **Tier A reached, solid;
-      Tier B blocked by a post-disclaimer stall (characterized below).**
-      Installs (`Success`, `primaryCpuAbi=armeabi-v7a`), launches, and stays
-      alive rendering its opening screen (Type-Moon logo + fiction
-      disclaimer). Blockers found and fixed along the way:
-      (1) the 9.0-r2 ISO ships only a 0-byte `/system/lib/libhoudini.so`
-      placeholder and `enable_nativebridge` has no download code — it loops
-      mounting `houdini9_y.sfs` from `/data/media/0/arm/`; the harness now
-      fetches that sfs in `scripts/prepare-android.py` (official
-      `dl.android-x86.org` endpoint, still live) and pushes it into the
-      guest, after which Houdini 9 loads (`Found /system/lib/libhoudini.so
-      version 3`). (2) With no guest sound device,
-      `AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE` was null and FGO's CRIWARE
-      audio init crashed (`Integer.parseInt(null)` in `nativeRender` →
-      ART abort, ~7 s after launch); attaching a silent-backend
-      `intel-hda`/`hda-duplex` QEMU audio device (default for Android
-      boots, `--audio-device` to override) fixed it — the game then runs
-      past CRIWARE initialization. (3) The immersive-mode confirmation
-      cling (system_server's `ImmersiveModeConfirmation`, not SystemUI)
-      stole input focus all run; the correct suppression is
-      `settings put secure immersive_mode_confirmations confirmed` (the
-      literal string, not a package list) plus `policy_control`
-      `immersive.preconfirms`, and the GOT IT button is at ~(617,202) —
-      earlier taps at y≈261 missed below the bubble and BACK is a designed
-      no-op there. The guest has no ARM64 bridge (`abilist64=x86_64` only),
-      so the arm64 bundle is expected to fail `NO_MATCHING_ABIS`.
-      *Stall characterization (Android-x86 9, disclaimer → black screen,
-      ~90 s in, persists ≥12 min):* with the overlay fixed, taps reach the
-      game but the screen goes black and never advances. Evidence from
-      strace (all 103 threads, 30 s), `/proc` snapshots, and a ptrace
-      PC/stack sampler (`tools/pcdump`, SEIZE-based): UnityMain executes a
-      tight guest-code loop in Houdini's translation cache (RSP/stack return
-      addresses in libunity + il2cpp frames) while the Loading/CRI worker
-      threads sit futex-parked; the process makes **zero** network syscalls
-      and zero file reads in the stall window (guest DNS/connect/TLS to
-      `game.fate-go.jp`/`data.fate-go.jp` verified working from the shell;
-      game sockets are established then abandoned). So the wait is local —
-      most consistent with an async-load completion (futex/atomic signal)
-      lost under Houdini 9 vs Unity 6000.0.68f1, i.e. a translator
-      incompatibility rather than a network problem.
-      *Bliss A/B (the stall disappears):* the same harness on BlissOS 15.9.2
-      (Android 12, Houdini in-system; see Usage) renders the disclaimer,
-      shows the data-update prompt, and **completes the 1.37 GB asset
-      download (Tier C)** — then deterministically crashes during title
-      loading in the graphics thread (`malloc(16777240) failed` →
-      `std::bad_alloc`, or a null deref in libhoudini), independent of guest
-      RAM (6/8/10 GiB): 32-bit VA exhaustion in the translated process —
-      confirmed via adb-root `/proc` capture at the crash window
-      (VmSize 3.65 GiB of the 4 GiB VA space, RSS 2.0 GiB; 2.2 GiB mapped
-      already at the Android-x86 stall point). The arm64 bundle on Bliss installs but crashes instantly
-      (SIGSEGV at 0xdead0000 in UnityMain); on Bliss 16 (ndk_translation
-      bridge) it aborts on `CHECK failed: HostPlatform::kHasF16C`, and
-      exposing F16C/AVX/XSAVE via `-cpu` turns that into SIGILL — VEX
-      execution is broken under WHPX on this host, so ARM64 is not viable
-      here yet. Under TCG (`--accel tcg --cpu max`) the same arm64 bundle
-      on Bliss 16 runs cleanly through disclaimer → connecting → dialogs
-      (F16C/VEX work under TCG; 64-bit process, VmSize ~37 GiB, no VA
-      wall) — just slowly, so classification needs long late phases.
-      Login (Tier D) was not reached; note Play Integrity token
-      requests already fail in-guest.
-      Diagnostics tooling: `scripts/prepare-strace-guest.py` fetches Alpine
-      strace/eu-stack + libs into `images/strace-guest/`; `fgo-test` runs
-      network strace + PC sampling + root `/proc` snapshots automatically
-      (`--rounds N` shortens the late-observation phase). The serial-root
-      diagnostics only exist on Android-x86 9 (Bliss has no console shell);
-      the core install/launch/drive flow works on both.
+      **Result so far: Tier A solid wherever the bundle launches; Tier C
+      (1.37 GB download completes) on Bliss 15 ARM32; Tiers B/D not yet
+      reached on any guest.** Details and evidence:
+      [Phase 4 results](#phase-4-results-so-far) below.
+
+## Phase 4 results so far
+
+FGO v2.141.1, from user-supplied splits in `images/fgo/` (never committed).
+Normal flow: Type-Moon logo → fiction disclaimer → CONNECTING → data-update
+dialog (1.37 GB) → title → login/tutorial.
+
+| Guest | Bundle | Accelerator | Furthest reached | First blocker |
+|---|---|---|---|---|
+| Android-x86 9.0-r2 | armeabi-v7a | WHPX | Disclaimer (Tier A) | Post-disclaimer stall, see below |
+| Bliss 15.9.2 (Android 12) | armeabi-v7a | WHPX | Download complete (Tier C) | Title-load crash: 32-bit VA exhaustion |
+| Bliss 15.9.2 | arm64-v8a | WHPX | Installs only | Instant SIGSEGV `0xdead0000` in UnityMain |
+| Bliss 16.9.7 (Android 13) | arm64-v8a | WHPX | Installs only | `ndk_translation` F16C check; SIGILL if VEX exposed |
+| Bliss 16.9.7 | arm64-v8a | TCG, `-cpu max` | Connecting → data-update dialog, downloading (79.1% observed) | Just slow; title/login not yet classified |
+
+Tier D (login) has not been reached on any guest. Play Integrity token
+requests already fail in-guest; a clean documented rejection there counts
+as Tier D.
+
+### Blockers fixed along the way
+
+1. **Houdini 9 (Android-x86 9 only).** The ISO ships a 0-byte
+   `/system/lib/libhoudini.so` placeholder and `enable_nativebridge` only
+   loops mounting `houdini9_y.sfs` from `/data/media/0/arm/`. The harness
+   fetches that sfs (`scripts/prepare-android.py`, still-live
+   `dl.android-x86.org` endpoint), pushes it into the guest, and Houdini 9
+   loads (`Found /system/lib/libhoudini.so version 3`).
+2. **Audio.** With no guest sound device,
+   `AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE` is null and FGO's CRIWARE
+   init crashes (`Integer.parseInt(null)` → ART abort, ~7 s after launch).
+   Attaching a silent-backend `intel-hda`/`hda-duplex` (default for Android
+   boots; `--audio-device` overrides) fixes it.
+3. **Immersive-mode cling.** `ImmersiveModeConfirmation` (system_server)
+   steals focus all run. Suppression: `settings put secure
+   immersive_mode_confirmations confirmed` (literal string) plus
+   `policy_control immersive.preconfirms=…`, seeded before launch; reactive
+   GOT IT tap targets the glyph centre ~(617,202) @1024×768. BACK is a
+   designed no-op on that window. (This guest also has no ARM64 bridge —
+   `abilist64=x86_64` only — so the arm64 bundle fails `NO_MATCHING_ABIS`
+   there, as expected.)
+
+### Android-x86 9 — post-disclaimer stall
+
+Disclaimer → black screen at ~90 s, persists ≥12 min; taps reach the game
+but it never advances. Evidence (Houdini 9):
+
+- All-thread strace (103 threads, 30 s), `/proc` snapshots, and the
+  SEIZE-based PC/stack sampler in `tools/pcdump`.
+- UnityMain spins in a tight guest-code loop in Houdini's translation
+  cache (stack returns into libunity/IL2CPP) while Loading/CRI workers sit
+  futex-parked.
+- **Zero** network syscalls and zero file reads in the stall window.
+  Guest DNS/connect/TLS to `game.fate-go.jp`/`data.fate-go.jp` works from
+  the shell; the game's own sockets connect, then are abandoned.
+- Conclusion: a local wait, most consistent with an async-load completion
+  (futex/atomic signal) lost under Houdini 9 vs Unity 6000.0.68f1 — a
+  translator incompatibility, not a network problem. (Play Asset Delivery
+  was ruled unlikely: no asset-pack splits in the XAPK, no PlayCore classes.)
+
+### Bliss 15 — download completes, title load crashes (ARM32)
+
+Houdini is in-system here, and the stall above disappears: disclaimer →
+data-update prompt → **1.37 GB download completes (Tier C)** → deterministic
+crash while loading the title screen on the graphics thread:
+
+- `malloc(16777240) failed` → `std::bad_alloc` (fallback signature: null
+  deref in `libhoudini.so`), independent of guest RAM (6/8/10 GiB).
+- adb-root `/proc` capture at the crash window confirms **32-bit VA
+  exhaustion**: VmSize 3.65 GiB of the 4 GiB VA space, RSS 2.0 GiB
+  (2.2 GiB was already mapped at the Android-x86 stall point).
+
+The arm64 bundle here installs but crashes instantly (SIGSEGV
+`0xdead0000`, UnityMain).
+
+### Bliss 16 — ARM64 needs TCG on this host
+
+Bliss 16's bridge is `libndk_translation` (not Houdini). Under WHPX the
+arm64 bundle aborts in a Unity job worker:
+`CHECK failed: HostPlatform::kHasF16C`. Exposing
+`+f16c/+sse4.2/+avx/+xsave` via `-cpu` converts that to SIGILL at the F16C
+convert itself — VEX execution is broken under WHPX on this host (same
+XSAVE limitation as the Phase 2 `host`/`max` crashes).
+
+Under **TCG** (`--accel tcg --cpu max`) the same bundle runs cleanly:
+disclaimer → CONNECTING → cache-clear/data-update dialogs, no crashes,
+64-bit process at VmSize ~37 GiB — no VA wall. It is only slow
+(software emulation of an already-translated workload), so classification
+needs long runs (`--rounds` in the dozens; late-phase taps alternate
+centre / data-update START button so late dialogs still get tapped).
+
+### Attempted and discarded
+
+- **`HWC=drmfb GRALLOC=gbm` on Bliss 15** (candidate low-VA graphics
+  profile): the guest never reaches `boot_completed` — graphics init
+  wedges with no usable DRM device on QEMU std-VGA. Not viable.
+
+### Diagnostics tooling
+
+- `scripts/prepare-strace-guest.py` — Alpine strace/eu-stack + libs into
+  `images/strace-guest/` (gitignored).
+- `tools/pcdump` — SEIZE-based PC/stack sampler (static musl). SIGQUIT
+  dumps crash under Houdini and per-TID `eu-stack` attach is EPERM in the
+  guest shell domain, hence this tool.
+- `fgo-test` automatically runs network strace + PC sampling + root
+  `/proc` snapshots (incl. smaps at 45 s / drive / late points);
+  `--rounds N` shortens the late-observation phase.
+- Serial-root diagnostics exist only on Android-x86 9 (Bliss has no
+  console shell); the core install/launch/drive flow works on all guests.
 
 ## Usage
 
