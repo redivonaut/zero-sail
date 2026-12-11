@@ -2299,7 +2299,14 @@ pub fn run_fgo_test(
     // (slow shader/scene load vs true stall), tapping center occasionally.
     for i in 1..=late_rounds.max(1) {
         s.wait_seconds(Duration::from_secs(50));
-        tap(&mut s, 0.50, 0.50);
+        // Alternate center taps with the data-update START button position:
+        // on slow guests (TCG) the dialog can appear well into the late
+        // phase, after the fixed drive-tap sequence has passed.
+        if i % 2 == 0 {
+            tap(&mut s, 0.64, 0.71);
+        } else {
+            tap(&mut s, 0.50, 0.50);
+        }
         s.wait_seconds(Duration::from_secs(5));
         let sd = s.screendump(&screendump_dir.join(format!("fgo-late-{i}.png")));
         s.steps.push(format!("screendump@late{i}: {sd}"));

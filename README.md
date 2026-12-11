@@ -96,7 +96,11 @@ macOS (`hvf`) later. Not a finished product; see the tiers below.
       bridge) it aborts on `CHECK failed: HostPlatform::kHasF16C`, and
       exposing F16C/AVX/XSAVE via `-cpu` turns that into SIGILL — VEX
       execution is broken under WHPX on this host, so ARM64 is not viable
-      here yet. Login (Tier D) was not reached; note Play Integrity token
+      here yet. Under TCG (`--accel tcg --cpu max`) the same arm64 bundle
+      on Bliss 16 runs cleanly through disclaimer → connecting → dialogs
+      (F16C/VEX work under TCG; 64-bit process, VmSize ~37 GiB, no VA
+      wall) — just slowly, so classification needs long late phases.
+      Login (Tier D) was not reached; note Play Integrity token
       requests already fail in-guest.
       Diagnostics tooling: `scripts/prepare-strace-guest.py` fetches Alpine
       strace/eu-stack + libs into `images/strace-guest/`; `fgo-test` runs
