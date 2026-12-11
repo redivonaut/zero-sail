@@ -276,6 +276,9 @@ cargo test                    # unit tests (accel selection, QEMU args)
 - [Diagnostics](docs/diagnostics.md) — automatic `fgo-test` captures, manual adb captures, in-guest tool builds, frame-file naming, and QMP notes.
 - [FAQ](docs/faq.md) — honest answers and known limitations (login/save status, TCG speed, downloads, audio, missing hardware).
 - [Changelog](CHANGELOG.md) — milestone log grouped by theme under Unreleased; no tagged releases yet.
+- [Compatibility](docs/compatibility.md) — tested QEMU/adb/guest versions, WHPX accelerator and XSAVE-caveat host context, per-guest Rank results, and explicitly untested combinations.
+- [Contributing](CONTRIBUTING.md) — build/test/run commands, repo layout, `images/` policy, Rank terminology, and PR expectations.
+- [Security](SECURITY.md) — local research-tool threat model (localhost QMP/serial/adb control channels) and private vulnerability reporting.
 
 ## Rank scale (what "done" means for research)
 
