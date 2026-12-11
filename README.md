@@ -300,3 +300,11 @@ Get-WindowsOptionalFeature -Online -FeatureName HypervisorPlatform
 No bypassing Play Integrity / anti-tamper, no redistributing FGO or Android
 images, no modifying the game. Use only with your own account/APK at your own
 risk — emulators are unsupported by the publisher.
+
+## License
+
+Dual-licensed under MIT OR Apache-2.0 (`LICENSE-MIT` / `LICENSE-APACHE`;
+`Cargo.toml` declares the same). This covers the Zero Sail code only:
+QEMU is an external process we launch (its own GPL terms apply to it),
+guest images are downloaded under their own licenses, and FGO itself is
+user-supplied and not covered — see Non-goals above.
