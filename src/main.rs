@@ -24,7 +24,7 @@ USAGE:
                              `python scripts/prepare-linux-smoke.py`)
   zero-sail boot-android [--timeout SECS] [--kernel P] [--initrd P]
                              [--cdrom P] [--disk P] [--serial-log P]
-                             [--screendump P] [--append S] [--adb-port N]
+                             [--screendump P] [--serial-port N] [--append S] [--adb-port N]
                              [--net-device D] [--accel A] [--memory MB]
                              [--smp N] [--cpu C] [--machine M]
                              Boot Android-x86 9 live image headlessly;
@@ -237,6 +237,7 @@ fn main() -> ExitCode {
                     "root=/dev/ram0 console=ttyS0,115200 loglevel=7 SETUPWIZARD=0".to_string(),
                 ),
                 serial_log: Some(PathBuf::from("images/android-boot.log")),
+                serial_socket_port: Some(7777),
                 cdrom: Some(PathBuf::from("images/android-x86_64-9.0-r2.iso")),
                 disk: Some(PathBuf::from("images/android-data.qcow2")),
                 adb_hostfwd_port: Some(5555),
@@ -283,6 +284,12 @@ fn main() -> ExitCode {
                     "--serial-log" => {
                         if let Some(v) = next {
                             cfg.serial_log = Some(PathBuf::from(v));
+                        }
+                        i += 1;
+                    }
+                    "--serial-port" => {
+                        if let Some(v) = next {
+                            cfg.serial_socket_port = v.parse().ok().filter(|p| *p != 0);
                         }
                         i += 1;
                     }

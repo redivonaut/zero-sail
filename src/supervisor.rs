@@ -5,7 +5,7 @@
 //! `boot-android` (Phase 2b) boots an Android-x86 live image via direct
 //! kernel boot and verifies it through adb + a QMP screendump.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -23,7 +23,11 @@ pub struct QemuConfig {
     pub initrd: Option<PathBuf>,
     pub append: Option<String>,
     /// Guest serial port captured to this file (-serial file:<path>).
+    /// Superseded by serial_socket_port when both are set.
     pub serial_log: Option<PathBuf>,
+    /// If set, expose the serial port on a TCP socket instead of a file
+    /// (bidirectional: the harness can read a guest shell and send commands).
+    pub serial_socket_port: Option<u16>,
     /// -no-reboot: a guest reboot (e.g. panic=-1) exits QEMU instead of
     /// rebooting. Poweroff exits regardless.
     pub no_reboot: bool,
@@ -54,6 +58,7 @@ impl Default for QemuConfig {
             initrd: None,
             append: None,
             serial_log: None,
+            serial_socket_port: None,
             no_reboot: false,
             cpu: None,
             machine: None,
@@ -98,7 +103,14 @@ impl QemuConfig {
             args.push("-append".to_string());
             args.push(append.clone());
         }
-        if let Some(log) = &self.serial_log {
+        if let Some(port) = self.serial_socket_port {
+            args.push("-chardev".to_string());
+            args.push(format!(
+                "socket,id=ser0,host=127.0.0.1,port={port},server=on,wait=off"
+            ));
+            args.push("-serial".to_string());
+            args.push("chardev:ser0".to_string());
+        } else if let Some(log) = &self.serial_log {
             args.push("-serial".to_string());
             args.push(format!("file:{}", log.display()));
         }
@@ -658,6 +670,152 @@ fn boot_highlights(log: &str) -> Vec<String> {
     hits[start..].to_vec()
 }
 
+/// Bidirectional serial link over a TCP socket to the guest console.
+/// Drained output is mirrored to the serial log file and accumulated in
+/// `buf` for prompt detection; `send_line` types commands into a guest shell.
+struct SerialLink {
+    stream: TcpStream,
+    buf: String,
+    log_file: std::fs::File,
+}
+
+impl SerialLink {
+    fn connect(port: u16, child: &mut Child, serial_log: &Path) -> Option<Self> {
+        let addr = format!("127.0.0.1:{port}");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let stream = loop {
+            match TcpStream::connect(&addr) {
+                Ok(s) => break s,
+                Err(_) => {
+                    if child.try_wait().ok().flatten().is_some() || Instant::now() >= deadline {
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
+        let _ = stream.set_nodelay(true);
+        let log_file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(serial_log)
+            .ok()?;
+        Some(Self {
+            stream,
+            buf: String::new(),
+            log_file,
+        })
+    }
+
+    /// Read whatever is available right now (short timeout). Returns bytes read.
+    fn drain(&mut self) -> usize {
+        let mut total = 0;
+        let mut chunk = [0u8; 8192];
+        loop {
+            match self.stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total += n;
+                    let _ = self.log_file.write_all(&chunk[..n]);
+                    self.buf
+                        .push_str(&String::from_utf8_lossy(&chunk[..n]));
+                    // Keep only the tail; prompt search doesn't need full history.
+                    if self.buf.len() > 1_000_000 {
+                        self.buf.drain(..500_000);
+                    }
+                }
+                Err(_) => break, // timeout (no data) or closed
+            }
+        }
+        total
+    }
+
+    fn send_line(&mut self, line: &str) {
+        let _ = self.stream.write_all(line.as_bytes());
+        let _ = self.stream.write_all(b"\n");
+        let _ = self.stream.flush();
+    }
+}
+
+/// Commands typed into the Android-x86 serial console shell (root) once its
+/// prompt appears: dump the state that decides adb-over-TCP, then make adbd
+/// listen on TCP 5555 (`service.adb.tcp.port` + restart — this is the
+/// standard trick; adbd re-reads the property on start).
+const SERIAL_DIAG_COMMANDS: &[&str] = &[
+    "echo ZERO-SAIL-SERIAL-ALIVE",
+    "id",
+    "getprop sys.boot_completed",
+    "getprop ro.adb.secure",
+    // ARM native-bridge gate (Phase 4 viability): if arm64-v8a is absent from
+    // abilist64 and no bridge prop is set, the arm64-only FGO split cannot
+    // install on this guest, however well everything else works.
+    "getprop ro.product.cpu.abi",
+    "getprop ro.product.cpu.abilist",
+    "getprop ro.product.cpu.abilist64",
+    "getprop ro.dalvik.vm.native.bridge",
+    "getprop ro.enable.native.bridge.exec",
+    "getprop ro.dalvik.vm.isa.arm",
+    "getprop ro.dalvik.vm.isa.arm64",
+    "date",
+    "ip addr show",
+    // Android-x86 presents the wired NIC as wifi_eth; netd flushes routes we
+    // add manually (observed: ping works once, then "Network is
+    // unreachable"). Countermeasure: WiFi stack OFF, static user-net address
+    // (10.0.2.0/24 is fixed in QEMU slirp), and a background loop re-adding
+    // the default route every 2s so hostfwd->guest replies usually have a
+    // route. `ip rule`/table dumps are diagnostic evidence for the flush.
+    "svc wifi disable",
+    "sleep 2",
+    "ip addr show",
+    "ip rule show",
+    "ip route show table all | head -60",
+    "ip addr show wifi_eth | grep -q 'inet ' || ip addr add 10.0.2.15/24 dev wifi_eth",
+    // Policy routing: fwmark-0 sockets look up legacy_system/legacy_network,
+    // never main — routes must go into netd's own tables (1004 already holds
+    // this interface's IPv6 routes). Errors are visible evidence if a table
+    // name doesn't resolve.
+    "for t in legacy_system legacy_network local_network 1004 main; do ip route add 10.0.2.0/24 dev wifi_eth table $t; ip route add default via 10.0.2.2 dev wifi_eth table $t; done",
+    "ip route show table legacy_network",
+    "ip route show table 1004",
+    "setsid sh -c 'while true; do for t in legacy_system legacy_network local_network 1004 main; do ip route add 10.0.2.0/24 dev wifi_eth table $t 2>/dev/null; ip route add default via 10.0.2.2 dev wifi_eth table $t 2>/dev/null; done; sleep 3; done' </dev/null >/dev/null 2>&1 &",
+    "sleep 3",
+    "ip route show table legacy_network",
+    "ping -c 3 -W 2 10.0.2.2",
+    "ping -c 2 -W 2 8.8.8.8",
+    "netstat -an | grep 5555",
+    "setprop persist.adb.tcp.port 5555",
+    "setprop service.adb.tcp.port 5555",
+    "stop adbd",
+    "start adbd",
+    "sleep 2",
+    "netstat -an | grep 5555",
+    "echo ZERO-SAIL-ADB-TRIGGERED",
+];
+
+/// Drain the serial socket; if the guest console shell prompt has appeared
+/// and `allow_send` is set (first time, or a periodic resend — the WiFi
+/// service may reset the interface/address after our first attempt), type
+/// the diagnostic commands in. Returns true on the call that sent them.
+fn serial_housekeeping(
+    link: &mut Option<SerialLink>,
+    diag_sent: &mut bool,
+    allow_send: bool,
+) -> bool {
+    let Some(link) = link.as_mut() else {
+        return false;
+    };
+    link.drain();
+    if allow_send && link.buf.contains("console:/ #") {
+        for cmd in SERIAL_DIAG_COMMANDS {
+            link.send_line(cmd);
+        }
+        *diag_sent = true;
+        return true;
+    }
+    false
+}
+
 /// Phase 2b: boot the Android-x86 live image headlessly (direct -kernel
 /// boot; ISO attached as CD-ROM for system.sfs; blank IDE disk created on
 /// first run) and verify Android reached userspace by polling adb for
@@ -718,6 +876,18 @@ pub fn run_android_boot(
     }
 
     let mut child = spawn_qemu(&info.path, &cfg)?;
+    // Optional bidirectional serial link (socket mode): mirror to the log
+    // file ourselves since QEMU isn't writing it in this mode.
+    let mut serial_link: Option<SerialLink> = match cfg.serial_socket_port {
+        Some(port) => SerialLink::connect(port, &mut child, &serial_log),
+        None => None,
+    };
+    if cfg.serial_socket_port.is_some() && serial_link.is_none() {
+        steps.push("WARNING: could not connect to serial socket; serial log may be empty".to_string());
+    }
+    let mut serial_diag_sent = false;
+    let mut last_diag_sent: Option<Instant> = None;
+    let mut diag_announced = false;
     let start = Instant::now();
     let deadline = start + timeout;
 
@@ -733,6 +903,16 @@ pub fn run_android_boot(
     if let Some(adb_bin) = &adb {
         let mut next_attempt = start + Duration::from_secs(15);
         while Instant::now() < deadline {
+            let allow_diag = last_diag_sent
+                .map(|t| t.elapsed() > Duration::from_secs(60))
+                .unwrap_or(true);
+            if serial_housekeeping(&mut serial_link, &mut serial_diag_sent, allow_diag) {
+                last_diag_sent = Some(Instant::now());
+                if !diag_announced {
+                    steps.push("serial console prompt seen; typed diagnostic/adbd commands".to_string());
+                    diag_announced = true;
+                }
+            }
             if let Ok(Some(status)) = child.try_wait() {
                 steps.push(format!("QEMU exited early ({status})"));
                 break;
@@ -772,6 +952,16 @@ pub fn run_android_boot(
         steps.push("WARNING: adb not found; cannot poll boot_completed (install platform-tools)".to_string());
         // Still give the guest the full window before screendump/shutdown.
         while Instant::now() < deadline {
+            let allow_diag = last_diag_sent
+                .map(|t| t.elapsed() > Duration::from_secs(60))
+                .unwrap_or(true);
+            if serial_housekeeping(&mut serial_link, &mut serial_diag_sent, allow_diag) {
+                last_diag_sent = Some(Instant::now());
+                if !diag_announced {
+                    steps.push("serial console prompt seen; typed diagnostic/adbd commands".to_string());
+                    diag_announced = true;
+                }
+            }
             if let Ok(Some(status)) = child.try_wait() {
                 steps.push(format!("QEMU exited early ({status})"));
                 break;
@@ -780,6 +970,17 @@ pub fn run_android_boot(
         }
     }
     let elapsed = start.elapsed().as_secs();
+
+    // Final serial drain so command responses land in the log file.
+    for _ in 0..3 {
+        if let Some(link) = serial_link.as_mut() {
+            link.drain();
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    if serial_diag_sent {
+        steps.push("serial diagnostics were sent to the guest console shell (see serial log)".to_string());
+    }
 
     // Screendump (PNG preferred, PPM fallback) + adb snapshot, before shutdown.
     let mut screendump_info = "not captured (QEMU not running)".to_string();
@@ -984,6 +1185,8 @@ mod tests {
         let cfg = QemuConfig {
             machine: Some("q35".to_string()),
             cpu: Some("max".to_string()),
+            serial_log: Some(PathBuf::from("images/android-boot.log")),
+            serial_socket_port: Some(7777),
             cdrom: Some(PathBuf::from("images/android-x86_64-9.0-r2.iso")),
             disk: Some(PathBuf::from("images/android-data.qcow2")),
             adb_hostfwd_port: Some(5555),
@@ -1006,5 +1209,12 @@ mod tests {
             "args: {joined}"
         );
         assert!(joined.contains("virtio-net-pci,netdev=n0"), "args: {joined}");
+        // Socket serial supersedes file serial when both are configured.
+        assert!(
+            joined.contains("socket,id=ser0,host=127.0.0.1,port=7777,server=on,wait=off"),
+            "args: {joined}"
+        );
+        assert!(joined.contains("-serial chardev:ser0"), "args: {joined}");
+        assert!(!joined.contains("file:images/android-boot.log"), "args: {joined}");
     }
 }
