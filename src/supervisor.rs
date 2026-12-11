@@ -4,6 +4,33 @@
 //! a tiny kernel+initramfs and checking its serial log for a sentinel;
 //! `boot-android` (Phase 2b) boots an Android-x86 live image via direct
 //! kernel boot and verifies it through adb + a QMP screendump.
+//!
+//! Flow per run: `main` fills a `QemuConfig`; a `run_*` entry point
+//! locates QEMU, spawns it, then drives it via QMP and/or adb/serial
+//! until a pass criterion or timeout, always shutting QEMU down and
+//! returning a joined step summary (evidence included on error).
+//! Android runs go through `AndroidSession`: spawn (validate inputs,
+//! ensure the data disk, maybe format it, maybe check a `-loadvm` tag),
+//! wait for `sys.boot_completed`, then drive/classify (taps, screendumps,
+//! logcat) in `run_fgo_test`, then snapshot hooks and shutdown.
+//!
+//! Transports: QMP over localhost TCP (see `QmpClient` for the protocol
+//! assumptions); a bidirectional serial socket when configured —
+//! Android-x86 drops to a root shell on ttyS0 (`console:/ #`) reachable
+//! this way, which is how adbd-on-TCP and the eth0 rename are
+//! bootstrapped; guests without that shell (Bliss) never trigger the
+//! serial diag batch, so serial-root steps are skipped. adb reaches the
+//! guest over user-net hostfwd to port 5555.
+//!
+//! A blank DATA disk is partitioned+ext4-formatted by a one-shot Alpine
+//! formatter guest before first Android boot (see `format_data_disk`).
+//! Internal snapshots (`savevm`/`-loadvm`) capture RAM+device+disk:
+//! restore requires the capture run's accel/cpu/smp/memory/machine
+//! tuple and reverts the disk to the snapshot point (see the
+//! `QemuConfig` snapshot fields). Binary lookup falls back through env
+//! vars (`ZERO_SAIL_QEMU`/`ZERO_SAIL_ADB`, with legacy `FGO_EMU_*`
+//! spellings), PATH, and well-known install dirs (see `locate_qemu` /
+//! `locate_adb`).
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
@@ -11,12 +38,24 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
+/// Everything needed to build one QEMU command line (see `build_args`):
+/// accelerator/memory shape, direct-boot media, serial transport,
+/// networking/audio devices, and snapshot hooks. `None`/`false` fields
+/// simply omit their QEMU flags. Defaults in `impl Default` are the
+/// `smoke` shape (WHPX, 6 GiB, 4 vCPUs, headless, QMP on 4444).
 #[derive(Debug, Clone)]
 pub struct QemuConfig {
+    /// QEMU accelerator (`-accel`), e.g. "whpx" / "kvm" / "hvf" / "tcg";
+    /// normally seeded from the probe recommendation in `main`.
     pub accel: String,
+    /// Guest RAM in MiB (`-m`).
     pub memory_mb: u32,
+    /// Guest vCPU count (`-smp`).
     pub smp: u32,
+    /// Localhost TCP port for the QMP server
+    /// (`-qmp tcp:127.0.0.1:<port>,server=on,wait=off`).
     pub qmp_port: u16,
+    /// True: `-display none`. False: `-display sdl` (interactive window).
     pub headless: bool,
     /// Direct kernel boot (Phase 2a): -kernel/-initrd/-append. None = no guest.
     pub kernel: Option<PathBuf>,
@@ -37,7 +76,8 @@ pub struct QemuConfig {
     /// ISO attached as IDE CD-ROM (Android-x86 Live CD: initramfs finds
     /// system.sfs on it).
     pub cdrom: Option<PathBuf>,
-    /// IDE hard disk (qcow2). Auto-created by run_android_boot if missing.
+    /// IDE hard disk (qcow2). Created as 16G by `AndroidSession::spawn`
+    /// (used by both `run_android_boot` and `run_fgo_test`) if missing.
     pub disk: Option<PathBuf>,
     /// If set, user-mode networking with hostfwd tcp::<port>-:5555 so the
     /// host can `adb connect 127.0.0.1:<port>`.
@@ -64,7 +104,8 @@ pub struct QemuConfig {
     /// shutdown (end-of-run checkpoint; see
     /// AndroidSession::maybe_save_snapshot_before_shutdown). No settle
     /// wait. NOTE: restoring this tag reverts the disk to the checkpoint
-    /// (e.g. post-download state); accel/cpu/smp/memory must match capture.
+    /// (e.g. post-download state); accel/cpu/smp/memory/machine must
+    /// match capture.
     pub snapshot_before_shutdown: Option<String>,
 }
 
@@ -199,9 +240,13 @@ impl QemuConfig {
     }
 }
 
+/// A located `qemu-system-x86_64` binary and its reported version.
 #[derive(Debug, Clone)]
 pub struct QemuInfo {
+    /// Binary path that answered `--version`; may be a bare name
+    /// resolved through PATH when spawned.
     pub path: PathBuf,
+    /// First line of the binary's `--version` output.
     pub version_line: String,
 }
 
@@ -214,8 +259,12 @@ fn version_of(candidate: &Path) -> Option<String> {
     text.lines().next().map(|s| s.trim().to_string())
 }
 
-/// Locate qemu-system-x86_64: $ZERO_SAIL_QEMU (or legacy $FGO_EMU_QEMU),
-/// then PATH, then common install dirs.
+/// Locate qemu-system-x86_64, trying in order: `$ZERO_SAIL_QEMU`, then
+/// legacy `$FGO_EMU_QEMU` (each pushed if set, validity decided by
+/// probing), the bare `qemu-system-x86_64(.exe)` name resolved via
+/// PATH, then well-known installs (`C:\Program Files\qemu\...` on
+/// Windows; `/usr/bin`, `/usr/local/bin`, `/opt/homebrew/bin` elsewhere).
+/// The first candidate whose `--version` succeeds wins; `None` if none do.
 pub fn locate_qemu() -> Option<QemuInfo> {
     let mut candidates: Vec<PathBuf> = Vec::new();
 
@@ -260,8 +309,16 @@ pub fn spawn_qemu(binary: &Path, cfg: &QemuConfig) -> std::io::Result<Child> {
     Command::new(binary).args(cfg.build_args()).spawn()
 }
 
-/// Minimal QMP (QEMU Monitor Protocol) client over TCP:
-/// read greeting -> `qmp_capabilities` -> commands -> `quit`.
+/// Minimal QMP (QEMU Monitor Protocol) client over TCP.
+///
+/// Protocol assumptions this client relies on: `connect` reads (but does
+/// not negotiate) the greeting JSON line; the caller must then execute
+/// `qmp_capabilities` on each fresh connection before any other command
+/// (every call site here does, then optionally `quit` at the end).
+/// Messages are one JSON object per line; `execute`/`execute_with_args`
+/// loop past async event objects until a `return` (success) or `error`
+/// object arrives, and EOF before either is an error. Long-running
+/// commands (e.g. `savevm`) raise the timeout via `set_read_timeout`.
 pub struct QmpClient {
     writer: TcpStream,
     reader: BufReader<TcpStream>,
@@ -269,6 +326,10 @@ pub struct QmpClient {
 }
 
 impl QmpClient {
+    /// Connect to the QMP server on `port`, retrying for up to 15 s
+    /// while QEMU starts; fails fast if `child` exits first. Sets a 10 s
+    /// read timeout, reads the greeting line, and requires it to carry
+    /// a `QMP` key. Does not negotiate capabilities (see type docs).
     pub fn connect(port: u16, child: &mut Child) -> Result<Self, Box<dyn std::error::Error>> {
         let addr = format!("127.0.0.1:{port}");
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -366,6 +427,8 @@ impl QmpClient {
         }
     }
 
+    /// QEMU version (`major.minor.micro`) from the greeting read at
+    /// connect time; `"unknown"` if the greeting lacks it.
     pub fn greeting_version(&self) -> String {
         match self.greeting.pointer("/QMP/version/qemu") {
             Some(v) => format!(
@@ -382,6 +445,8 @@ impl QmpClient {
 /// Smoke test: spawn QEMU with no guest/disk, connect QMP, query status and
 /// version, then quit cleanly. Proves exe -> QEMU -> hypervisor works
 /// (on Windows, QEMU internally creates and destroys the WHP partition).
+/// The QMP `quit` is best-effort, but the child is always waited on (10 s
+/// deadline, then killed) before the step summary is returned.
 pub fn run_smoke(cfg: &QemuConfig) -> Result<String, Box<dyn std::error::Error>> {
     let info = locate_qemu()
         .ok_or("qemu-system-x86_64 not found (see `check-qemu` for install hints)")?;
@@ -488,6 +553,9 @@ fn wait_for_exit(child: &mut Child, wait: Duration) -> Option<std::process::Exit
 /// serial log, that guest code executed (the initramfs /init prints
 /// `GUEST_MARKER` and powers off). On failure the tail of the serial log is
 /// included in the error so the reason (panic, missing driver, ...) is visible.
+/// `cfg.serial_log` defaults to `images/linux-boot.log` and is removed
+/// before spawning; polling ends on the marker, guest exit, or `timeout`.
+/// Shutdown then escalates: self-poweroff (5 s) -> QMP quit (5 s) -> kill.
 pub fn run_linux_boot(
     cfg: &QemuConfig,
     timeout: Duration,
@@ -670,8 +738,12 @@ fn run_with_timeout(
     Some((status, text))
 }
 
-/// Locate adb: $ZERO_SAIL_ADB (or legacy $FGO_EMU_ADB), then PATH, then the
-/// winget Platform-Tools install.
+/// Locate adb, trying in order: `$ZERO_SAIL_ADB`, then legacy
+/// `$FGO_EMU_ADB` (each pushed if set), the bare `adb`/`adb.exe` name
+/// resolved via PATH, then — on Windows only — every
+/// `Google.PlatformTools*` package under
+/// `%LOCALAPPDATA%\Microsoft\WinGet\Packages\...\platform-tools\`. The
+/// first candidate whose `--version` succeeds wins; `None` if none do.
 pub fn locate_adb() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     for var in ["ZERO_SAIL_ADB", "FGO_EMU_ADB"] {
@@ -815,7 +887,8 @@ pub const DATA_FORMAT_MARKER: &str = "ZERO-SAIL-DATA-FORMATTED";
 /// single Linux MBR partition at sector 2048 and runs BusyBox mke2fs, then
 /// powers off). Android-x86's initrd mounts DATA= verbatim with no
 /// formatting fallback, so the disk must arrive pre-formatted. One-shot:
-/// callers gate this on `disk_is_blank`.
+/// the sole caller gates this on `disk_needs_format` (no ext superblock
+/// magic at sector 2050; qemu-img read failures count as formatted).
 fn format_data_disk(
     qemu_binary: &Path,
     accel: &str,
@@ -1149,6 +1222,10 @@ pub struct AndroidSession {
     cfg: QemuConfig,
     child: Child,
     serial_link: Option<SerialLink>,
+    /// True once the serial diag batch has been typed at the guest root
+    /// shell. Gates the root-serial diagnostics in `run_fgo_test`
+    /// (pc-dump, stall snapshots, strace): guests with no such shell
+    /// (e.g. Bliss) never set it, so those steps are skipped.
     serial_diag_sent: bool,
     /// When true, pump_serial stops (re)sending the diag batch — used around
     /// one-shot serial snapshots so the guest shell queue isn't flooded by
@@ -1169,7 +1246,16 @@ pub struct AndroidSession {
 
 impl AndroidSession {
     /// Validate inputs, ensure the data disk exists, spawn QEMU, and connect
-    /// the serial socket (if configured).
+    /// the serial socket (if configured). In order: kernel/initrd/cdrom
+    /// must be configured and exist; the serial log defaults to
+    /// `images/android-boot.log` and is removed; a configured disk is
+    /// created as 16G qcow2 if absent; a configured `loadvm` tag must
+    /// already exist on the disk (fail fast instead of QEMU exiting);
+    /// and if the kernel cmdline uses `DATA=` on a disk with no ext
+    /// superblock, the blank disk is formatted by the Alpine formatter
+    /// guest (`format_data_disk`) — already-formatted disks are reused
+    /// untouched. QEMU's stdio is inherited, and the serial socket (if
+    /// configured) is connected with a warning step if that fails.
     pub fn spawn(cfg: &QemuConfig) -> Result<Self, Box<dyn std::error::Error>> {
         for (label, path) in [
             ("kernel", cfg.kernel.as_ref()),
@@ -1328,6 +1414,13 @@ impl AndroidSession {
     /// Poll adb for sys.boot_completed until `timeout` or QEMU exits.
     /// Android-x86 silences printk in normal mode, so adb (once the serial
     /// setup has addressed the NIC and started adbd on TCP) is the signal.
+    /// The deadline is `start + timeout` (start was stamped at spawn, so
+    /// the budget includes spawn/settle time already spent). Each loop
+    /// pumps the serial socket (diag batch on first prompt, resent every
+    /// 60 s via `pump_serial`); adb attempts begin 15 s after start and
+    /// repeat every 10 s (`connect`, then `getprop`), recording the
+    /// release/model props on success. Without an adb binary it only
+    /// pumps serial until the deadline/exit and returns false.
     pub fn wait_boot_completed(&mut self, timeout: Duration) -> bool {
         let deadline = self.start + timeout;
         let adb_bin = self.adb.clone();
@@ -1536,7 +1629,12 @@ impl AndroidSession {
     }
 
     /// QMP screendump (PNG preferred, PPM fallback). Returns a human-readable
-    /// result line for the report.
+    /// result line for the report. Best-effort, never fails the caller:
+    /// uses a fresh QMP connection (capabilities renegotiated), writes to
+    /// the absolute form of `path` (creating parent dirs, defaulting the
+    /// base to the current directory), retries as PPM (`*.ppm`) if PNG
+    /// fails, and reports "not captured (...)" if QEMU has exited or QMP
+    /// cannot be reached.
     pub fn screendump(&mut self, path: &Path) -> String {
         if let Ok(Some(_status)) = self.child.try_wait() {
             return "not captured (QEMU not running)".to_string();
@@ -1579,7 +1677,10 @@ impl AndroidSession {
     /// node names (our -drive sets none) — acceptable for a prototype.
     /// savevm pauses the guest while writing state (seconds to tens of
     /// seconds for multi-GiB touched RAM), hence the long read timeout.
-    /// Returns a human-readable result line for the report.
+    /// Returns a human-readable result line for the report. Restore
+    /// semantics: the tag restores only with the capture run's
+    /// accel/cpu/smp/memory/machine tuple, and the disk reverts to the
+    /// snapshot point (later installs/downloads are discarded).
     pub fn save_snapshot(&mut self, tag: &str) -> String {
         if let Ok(Some(_status)) = self.child.try_wait() {
             return "not saved (QEMU not running)".to_string();
@@ -1600,7 +1701,10 @@ impl AndroidSession {
 
     /// If --snapshot-after-boot was configured, let the just-booted guest
     /// settle briefly (boot anim/PackageManager churn) and capture the
-    /// snapshot. No-op otherwise. Callers gate on boot success.
+    /// snapshot. No-op otherwise. Callers gate on boot success. The
+    /// captured tag restores via `-loadvm` only with the same
+    /// accel/cpu/smp/memory/machine as this run, and restoring reverts
+    /// the disk to this settled post-boot point.
     pub fn maybe_save_snapshot_after_boot(&mut self) {
         let Some(tag) = self.cfg.snapshot_after_boot.clone() else {
             return;
@@ -1613,8 +1717,8 @@ impl AndroidSession {
     /// If --snapshot-before-shutdown was configured, capture the snapshot
     /// directly (no settle wait; this is an end-of-run checkpoint, e.g.
     /// post-download state). Restoring this tag reverts the disk to the
-    /// checkpoint; accel/cpu/smp/memory must match the capture run.
-    /// No-op otherwise.
+    /// checkpoint; accel/cpu/smp/memory/machine must match the capture
+    /// run. No-op otherwise.
     pub fn maybe_save_snapshot_before_shutdown(&mut self) {
         let Some(tag) = self.cfg.snapshot_before_shutdown.clone() else {
             return;
@@ -1623,7 +1727,11 @@ impl AndroidSession {
         self.steps.push(format!("snapshot-before-shutdown '{tag}': {msg}"));
     }
 
-    /// Graceful-ish shutdown: ACPI powerdown, then QMP quit, then kill.
+    /// Graceful-ish shutdown: 1 s grace for an already-exited guest,
+    /// then ACPI powerdown over a fresh QMP connection (wait 10 s), then
+    /// QMP `quit` via `try_qmp_quit` (wait 5 s), then kill + reap.
+    /// Returns the exit status if the process was observed exiting
+    /// during those waits, else `None` (a step note records the kill).
     pub fn shutdown(&mut self) -> Option<std::process::ExitStatus> {
         let mut exited = wait_for_exit(&mut self.child, Duration::from_secs(1));
         if exited.is_none() {
@@ -1665,7 +1773,11 @@ impl AndroidSession {
 /// `sys.boot_completed=1` over the user-net hostfwd. A QMP screendump is
 /// captured before shutdown either way. PASS (Ok) iff boot_completed==1;
 /// otherwise the error carries the classification evidence (serial
-/// highlights, screendump path, adb output).
+/// highlights, screendump path, adb output). The snapshot hooks fire
+/// only on boot success: `--snapshot-after-boot` right after the boot
+/// wait (with its settle delay) and `--snapshot-before-shutdown` just
+/// before shutdown; on success the `/data` mount is also recorded as
+/// persistence evidence.
 pub fn run_android_boot(
     cfg: &QemuConfig,
     timeout: Duration,
@@ -1834,10 +1946,16 @@ fn capture_smaps(s: &AndroidSession, dir: &Path, label: &str) -> String {
 }
 
 /// Phase 4 discrimination test: boot Android (live image), install the given
-/// APK splits with `adb install-multiple`, launch FGO via monkey, and
-/// classify the result (install failure / not launched / launched = Rank A)
-/// from foreground-activity dumps, screendumps, and logcat. The full logcat
-/// dump is saved next to the screendumps as `fgo-logcat.txt`.
+/// APK splits with `adb install-multiple`, launch FGO via monkey, drive
+/// the opening screens with taps + screendumps (plus `late_rounds` late
+/// observation rounds of wait/tap/screendump/smaps), and classify the
+/// result from foreground-activity dumps, screendumps, and logcat:
+/// install failure, boot failure (aborts before install), not launched,
+/// launched-but-init/render failure (all `Err`), or launched cleanly
+/// (`Ok`, Rank A). The full logcat dump is saved next to the screendumps
+/// as `fgo-logcat.txt`. Root-serial diagnostics (pc-dump, stall
+/// snapshots, strace) run only when the serial diag batch was sent
+/// (`AndroidSession` serial shell present; see module docs).
 pub fn run_fgo_test(
     cfg: &QemuConfig,
     boot_timeout: Duration,
@@ -2596,7 +2714,9 @@ fn size_of(p: &Path) -> u64 {
     std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
 }
 
-/// Render a command line (binary + args) for display, quoting args with spaces.
+/// Render a command line (binary + args) for display (used by `plan`).
+/// An arg is double-quoted if it contains a space, or contains all of
+/// `,`, `=`, and `:` (the usual `-drive`/`-netdev`/`-qmp` value shape).
 pub fn render_command_line(binary: &Path, args: &[String]) -> String {
     let mut parts = vec![binary.to_string_lossy().into_owned()];
     for a in args {

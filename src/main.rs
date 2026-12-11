@@ -1,3 +1,12 @@
+//! zero-sail CLI entry point: parse a subcommand, build a `QemuConfig`
+//! (default accelerator comes from a fresh `probe::run()`), layer the
+//! shared flags (`parse_config_args`) and the subcommand's own flags on
+//! top, then delegate to `supervisor::run_*`. Each `run_*` returns either
+//! a joined step summary (printed to stdout, exit success) or an error
+//! carrying the same evidence (printed to stderr, exit failure).
+//! `probe` / `check-qemu` / `plan` never spawn QEMU; with no subcommand,
+//! `probe` runs.
+
 mod probe;
 mod supervisor;
 
@@ -67,8 +76,14 @@ USAGE:
 With no subcommand, `probe` runs.
 ";
 
-/// Parse `--accel`, `--memory`, `--smp`, `--cpu`, `--machine` flags
-/// (args[0] is the subcommand). Unknown flags are ignored here.
+/// Apply the shared `QemuConfig` flags to `cfg` and return it: `--accel`,
+/// `--memory` (MB), `--smp`, `--cpu`, `--machine`, `--audio-device`
+/// (`none` clears it), `--window` (clears `headless` for an SDL window),
+/// `--loadvm`, `--snapshot-after-boot`, and `--snapshot-before-shutdown`.
+/// Scanning starts at `args[1]` (`args[0]` is the subcommand); value flags
+/// consume the following arg, and a missing or unparseable numeric value
+/// leaves the current setting unchanged. Unknown flags are ignored
+/// here — each subcommand parses its own additional flags afterwards.
 fn parse_config_args(args: &[String], mut cfg: QemuConfig) -> QemuConfig {
     let mut i = 1;
     while i < args.len() {
@@ -140,18 +155,31 @@ fn parse_config_args(args: &[String], mut cfg: QemuConfig) -> QemuConfig {
     cfg
 }
 
-/// Android guest profile selected by `--guest <name>` (default android-x86).
-/// Bliss: same direct-kernel boot layout; in-system ARM bridge (no Houdini
-/// sideload needed); software-rendering profile (nomodeset/HWACCEL=0) since
-/// the default HWC wants a real GPU. Prep: `python scripts/prepare-bliss.py`.
+/// Android guest profile selected by `--guest <name>`: `android-x86`
+/// (default, also for any unrecognized name), `bliss` (BlissOS 15), or
+/// `bliss16` (BlissOS 16). All share the direct-kernel boot layout with
+/// their own `images/...` kernel/initrd/ISO/data-disk paths. The Bliss
+/// profiles add the software-rendering `nomodeset HWACCEL=0` append extra
+/// since the default HWC wants a real GPU; `bliss` additionally has an
+/// in-system ARM bridge (no Houdini sideload needed). Prep per the usage
+/// text: `prepare-android.py` for android-x86, `prepare-bliss.py` for
+/// Bliss.
 struct GuestProfile {
+    /// Direct-boot kernel path (`-kernel`).
     kernel: PathBuf,
+    /// Direct-boot initrd path (`-initrd`).
     initrd: PathBuf,
+    /// Live ISO attached as IDE CD-ROM (`-drive ...,media=cdrom`).
     cdrom: PathBuf,
+    /// Persistent qcow2 DATA disk (`-drive ...,if=ide,index=0`).
     disk: PathBuf,
+    /// Extra kernel-cmdline fragment appended to the shared `append`
+    /// string (empty for android-x86; software-rendering flags for Bliss).
     append_extra: &'static str,
 }
 
+/// Resolve the `--guest` profile: the first `--guest` flag wins; missing
+/// or unrecognized values fall back to the `android-x86` profile.
 fn guest_profile(args: &[String]) -> GuestProfile {
     let mut name = "android-x86";
     let mut i = 1;

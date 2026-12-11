@@ -7,29 +7,46 @@
 use serde::Serialize;
 use sysinfo::{Disks, System};
 
+/// One host disk/volume as reported by sysinfo (kind may be enriched on
+/// Windows; see `enrich_disk_kinds`).
 #[derive(Debug, Serialize)]
 pub struct DiskInfo {
+    /// Mount point (e.g. drive letter / path) as sysinfo reports it.
     pub mount: String,
+    /// Volume/device name as sysinfo reports it.
     pub name: String,
     /// sysinfo DiskKind: "SSD", "HDD", or "Unknown". A big HDD must not win
     /// over a smaller SSD for VM image placement — builds and guest I/O
     /// are far too latency-sensitive for spinning disks.
     pub kind: String,
+    /// Total capacity in bytes (sysinfo total space).
     pub total_bytes: u64,
+    /// Free space in bytes (sysinfo available space).
     pub free_bytes: u64,
 }
 
+/// Full host probe result: OS/CPU/virtualization facts, memory, ranked
+/// disks, the recommended QEMU accelerator, and human-readable notes.
+/// Serialized as-is by `probe --json`.
 #[derive(Debug, Serialize)]
 pub struct ProbeReport {
+    /// `std::env::consts::OS` ("windows" / "linux" / "macos" / ...).
     pub os: String,
+    /// sysinfo OS name; empty if unavailable.
     pub os_name: String,
+    /// sysinfo OS version; empty if unavailable.
     pub os_version: String,
+    /// `std::env::consts::ARCH` (e.g. "x86_64" / "aarch64").
     pub arch: String,
+    /// Brand string of the first logical CPU (trimmed); empty if none.
     pub cpu_brand: String,
+    /// Number of logical CPUs sysinfo enumerated.
     pub logical_cpus: usize,
     /// CPUID.01H:ECX[31] — a hypervisor is already running (e.g. VBS/Hyper-V on Windows).
     pub hypervisor_present_cpuid: bool,
-    /// AMD SVM (CPUID Fn8000_0001_ECX[2]) or Intel VMX (CPUID.01H:ECX[5]).
+    /// AMD SVM (CPUID Fn8000_0001_ECX[2]) or Intel VMX (CPUID.01H:ECX[5]);
+    /// the value is whether either bit is set. Always `Some` on x86_64;
+    /// `None` only on non-x86_64 builds, where CPUID is not probed at all.
     pub hardware_virtualization: Option<bool>,
     /// AMD nested paging (CPUID Fn8000_000A_EDX[0]). Intel EPT is not probed here.
     pub nested_paging_amd: Option<bool>,
@@ -37,10 +54,18 @@ pub struct ProbeReport {
     /// "inferred-running-hypervisor" when a hypervisor is masking CPUID
     /// (a running Windows hypervisor/VBS itself requires hardware virt + SLAT).
     pub hardware_virtualization_source: String,
+    /// Total physical RAM in bytes (sysinfo).
     pub total_memory_bytes: u64,
+    /// Currently available RAM in bytes (sysinfo); drives the low-RAM note.
     pub available_memory_bytes: u64,
+    /// Disks ranked best-first for VM images: SSDs before HDDs before
+    /// unknown kind, then most free space first (see `run`).
     pub disks: Vec<DiskInfo>,
+    /// Output of `recommend_accel` for this host (e.g. "whpx" / "kvm" /
+    /// "hvf" / "tcg").
     pub recommended_accel: String,
+    /// Human-readable warnings/observations (hypervisor present, virt
+    /// inferred, low RAM, preferred disk, TCG fallback). May be empty.
     pub notes: Vec<String>,
 }
 
@@ -115,6 +140,13 @@ fn enrich_disk_kinds(disks: &mut [DiskInfo]) {
 fn enrich_disk_kinds(_disks: &mut [DiskInfo]) {}
 
 /// Pick the QEMU accelerator for this host. Pure function — unit-tested.
+///
+/// Mapping: Windows x86_64 with hardware virt -> "whpx"; Linux
+/// x86_64/aarch64 with hardware virt -> "kvm"; macOS aarch64 -> "hvf"
+/// (native ARM64 guest via Hypervisor.framework, virt flag not checked);
+/// macOS x86_64 with hardware virt -> "hvf". Everything else (including
+/// any host without a detected hardware-virt path) falls back to "tcg"
+/// (software emulation).
 pub fn recommend_accel(os: &str, arch: &str, has_hardware_virt: bool) -> &'static str {
     match (os, arch) {
         ("windows", "x86_64") if has_hardware_virt => "whpx",
@@ -126,6 +158,12 @@ pub fn recommend_accel(os: &str, arch: &str, has_hardware_virt: bool) -> &'stati
     }
 }
 
+/// Collect the full probe report: sysinfo OS/CPU/memory/disks, direct
+/// CPUID virtualization bits, the hypervisor-present inference, Windows
+/// disk-kind enrichment, disk ranking (SSD, then HDD, then unknown;
+/// most free space first within a kind), the recommended accelerator,
+/// and advisory notes. On non-x86_64 builds CPUID is not probed, so the
+/// virt fields are `false`/`None` with source "cpuid".
 pub fn run() -> ProbeReport {
     let sys = System::new_all();
     let os = std::env::consts::OS.to_string();
@@ -234,6 +272,9 @@ pub fn run() -> ProbeReport {
     }
 }
 
+/// Print a probe report in the human-readable format used by the
+/// `probe` subcommand (without `--json`): OS/CPU/virt/RAM lines, the
+/// recommended accelerator, the ranked disk list, and any notes.
 pub fn print_human(r: &ProbeReport) {
     println!("== zero-sail hardware probe ==");
     println!("OS:            {} {} ({})", r.os_name, r.os_version, r.os);

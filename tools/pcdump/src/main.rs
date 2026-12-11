@@ -24,6 +24,8 @@ extern "C" {
     fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
 }
 
+/// One libc `ptrace` call; a `-1` return becomes an `Err` carrying the
+/// request/tid and the current errno (via `last_os_error`).
 fn ptrace_call(req: u32, tid: i32, addr: usize, data: usize) -> Result<i64, String> {
     let r = unsafe { ptrace(req, tid, addr, data) };
     if r == -1 {
@@ -62,6 +64,13 @@ fn threads(pid: i32) -> Vec<(i32, String, u64)> {
     out
 }
 
+/// Sample one thread once and return the report line (errors are encoded
+/// in the line, not propagated): SEIZE the tid, INTERRUPT it, wait for
+/// the ptrace stop, GETREGS into a scratch buffer (printed under both
+/// 32-bit-compat and 64-bit interpretations; most targets here are
+/// 32-bit), read 512 bytes of stack via `/proc/<pid>/mem` from RSP (or
+/// ESP), then DETACH. A failed SEIZE returns immediately (nothing to
+/// detach); failures after that are appended to the line.
 fn sample_once(pid: i32, tid: i32, mem: &mut fs::File) -> String {
     // SEIZE + INTERRUPT + wait for the ptrace-stop notification.
     let seize = ptrace_call(PTRACE_SEIZE, tid, 0, 0);
@@ -134,6 +143,13 @@ fn sample_once(pid: i32, tid: i32, mem: &mut fs::File) -> String {
     line
 }
 
+/// Usage: `pcdump <pid> [samples] [delay_ms]` (defaults: 10 samples,
+/// 150 ms apart; `pid <= 0` prints usage and exits 2). Prints the
+/// target's `/proc/<pid>/maps` for host-side symbolization, selects the
+/// leader thread plus every `UnityMain` thread sorted by utime
+/// descending, then samples each target per round, sleeping between
+/// rounds (never after the last). The `/proc/<pid>/mem` handle is
+/// opened once and shared by all samples; failure ends the run early.
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let pid: i32 = args.get(1).and_then(|a| a.parse().ok()).unwrap_or(-1);
