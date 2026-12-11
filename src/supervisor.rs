@@ -1,8 +1,7 @@
-//! Phase 1: QEMU supervisor skeleton.
-//!
-//! Locates the QEMU binary and builds its command line. Actually spawning
-//! QEMU and speaking QMP to it comes once QEMU is installed; until then the
-//! `plan` subcommand prints the exact command that would be run.
+//! QEMU supervisor: locate QEMU, build its command line, spawn it, and
+//! drive it over QMP. The `smoke` subcommand proves QEMU itself starts;
+//! `boot-linux` (Phase 2a) proves guest code actually executes by booting
+//! a tiny kernel+initramfs and checking its serial log for a sentinel.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
@@ -17,6 +16,15 @@ pub struct QemuConfig {
     pub smp: u32,
     pub qmp_port: u16,
     pub headless: bool,
+    /// Direct kernel boot (Phase 2a): -kernel/-initrd/-append. None = no guest.
+    pub kernel: Option<PathBuf>,
+    pub initrd: Option<PathBuf>,
+    pub append: Option<String>,
+    /// Guest serial port captured to this file (-serial file:<path>).
+    pub serial_log: Option<PathBuf>,
+    /// -no-reboot: a guest reboot (e.g. panic=-1) exits QEMU instead of
+    /// rebooting. Poweroff exits regardless.
+    pub no_reboot: bool,
 }
 
 impl Default for QemuConfig {
@@ -27,6 +35,11 @@ impl Default for QemuConfig {
             smp: 4,
             qmp_port: 4444,
             headless: true,
+            kernel: None,
+            initrd: None,
+            append: None,
+            serial_log: None,
+            no_reboot: false,
         }
     }
 }
@@ -34,7 +47,7 @@ impl Default for QemuConfig {
 impl QemuConfig {
     /// Command-line arguments (excluding the binary itself).
     pub fn build_args(&self) -> Vec<String> {
-        vec![
+        let mut args = vec![
             "-accel".to_string(),
             self.accel.clone(),
             "-m".to_string(),
@@ -48,7 +61,27 @@ impl QemuConfig {
             // server=on,wait=off is the modern spelling of server,nowait.
             "-qmp".to_string(),
             format!("tcp:127.0.0.1:{},server=on,wait=off", self.qmp_port),
-        ]
+        ];
+        if self.no_reboot {
+            args.push("-no-reboot".to_string());
+        }
+        if let Some(kernel) = &self.kernel {
+            args.push("-kernel".to_string());
+            args.push(kernel.to_string_lossy().into_owned());
+        }
+        if let Some(initrd) = &self.initrd {
+            args.push("-initrd".to_string());
+            args.push(initrd.to_string_lossy().into_owned());
+        }
+        if let Some(append) = &self.append {
+            args.push("-append".to_string());
+            args.push(append.clone());
+        }
+        if let Some(log) = &self.serial_log {
+            args.push("-serial".to_string());
+            args.push(format!("file:{}", log.display()));
+        }
+        args
     }
 }
 
@@ -250,6 +283,178 @@ pub fn run_smoke(cfg: &QemuConfig) -> Result<String, Box<dyn std::error::Error>>
     Ok(steps.join("\n"))
 }
 
+/// Sentinel printed by the test initramfs's /init on the serial console.
+/// Its presence in the serial log is the Phase 2a pass criterion.
+pub const GUEST_MARKER: &str = "FGO-EMU-GUEST-MARKER-OK";
+
+fn read_log(path: &Path) -> String {
+    match std::fs::read(path) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(_) => String::new(), // missing yet, or held open by QEMU
+    }
+}
+
+fn log_tail(log: &str, n: usize) -> String {
+    let lines: Vec<&str> = log.lines().filter(|l| !l.trim().is_empty()).collect();
+    let start = lines.len().saturating_sub(n);
+    lines[start..]
+        .iter()
+        .map(|l| format!("  | {l}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Ask a still-running QEMU to quit over QMP. Best-effort: returns whether
+/// the quit command was delivered.
+fn try_qmp_quit(cfg: &QemuConfig, child: &mut Child) -> bool {
+    let attempt = (|| -> Result<(), Box<dyn std::error::Error>> {
+        let mut qmp = QmpClient::connect(cfg.qmp_port, child)?;
+        qmp.execute("qmp_capabilities")?;
+        let _ = qmp.execute("quit");
+        Ok(())
+    })();
+    attempt.is_ok()
+}
+
+/// Wait up to `wait` for `child` to exit; returns its status if it did.
+fn wait_for_exit(child: &mut Child, wait: Duration) -> Option<std::process::ExitStatus> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Phase 2a: boot a tiny Linux kernel+initramfs guest and verify, from its
+/// serial log, that guest code executed (the initramfs /init prints
+/// `GUEST_MARKER` and powers off). On failure the tail of the serial log is
+/// included in the error so the reason (panic, missing driver, ...) is visible.
+pub fn run_linux_boot(
+    cfg: &QemuConfig,
+    timeout: Duration,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let kernel = cfg
+        .kernel
+        .as_ref()
+        .ok_or("boot-linux requires a kernel path")?;
+    let initrd = cfg
+        .initrd
+        .as_ref()
+        .ok_or("boot-linux requires an initrd path")?;
+    for (label, path) in [("kernel", kernel), ("initrd", initrd)] {
+        if !path.exists() {
+            return Err(format!(
+                "{label} not found: {} (prepare it with: python scripts/prepare-linux-smoke.py)",
+                path.display()
+            )
+            .into());
+        }
+    }
+    let mut cfg = cfg.clone();
+    if cfg.serial_log.is_none() {
+        cfg.serial_log = Some(PathBuf::from("images/linux-boot.log"));
+    }
+    let serial_log = cfg.serial_log.clone().unwrap();
+    if let Some(parent) = serial_log.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let _ = std::fs::remove_file(&serial_log);
+
+    let info = locate_qemu()
+        .ok_or("qemu-system-x86_64 not found (see `check-qemu` for install hints)")?;
+    let mut steps = vec![format!(
+        "launching {} (-accel {}, -m {} MiB, kernel {}, initrd {})",
+        info.path.display(),
+        cfg.accel,
+        cfg.memory_mb,
+        kernel.display(),
+        initrd.display()
+    )];
+    let mut child = spawn_qemu(&info.path, &cfg)?;
+
+    // Poll: marker seen, guest exited on its own (poweroff/panic), or timeout.
+    let deadline = Instant::now() + timeout;
+    let mut marker_seen = false;
+    let mut exited: Option<std::process::ExitStatus> = None;
+    loop {
+        if read_log(&serial_log).contains(GUEST_MARKER) {
+            marker_seen = true;
+            break;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                exited = Some(status);
+                break;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            Err(e) => return Err(format!("waiting on QEMU failed: {e}").into()),
+        }
+    }
+
+    // Shut QEMU down: it should power off by itself after the marker; if it
+    // is still running (marker path), ask via QMP; last resort, kill.
+    if exited.is_none() {
+        exited = wait_for_exit(&mut child, Duration::from_secs(5));
+    }
+    if exited.is_none() {
+        steps.push("guest still running; sending QMP quit".to_string());
+        let _ = try_qmp_quit(&cfg, &mut child);
+        exited = wait_for_exit(&mut child, Duration::from_secs(5));
+    }
+    if exited.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+        steps.push("QMP quit failed; killed QEMU".to_string());
+    }
+
+    let log = read_log(&serial_log);
+    let line_count = log.lines().count();
+    // One last check: the marker may have landed just as the guest powered off.
+    if !marker_seen && log.contains(GUEST_MARKER) {
+        marker_seen = true;
+    }
+    steps.push(format!(
+        "serial log: {} ({} lines)",
+        serial_log.display(),
+        line_count
+    ));
+    match exited {
+        Some(status) => steps.push(format!("QEMU exited ({status})")),
+        None => steps.push("QEMU did not exit".to_string()),
+    }
+    let tail = log_tail(&log, 15);
+
+    if marker_seen {
+        steps.push(format!("guest marker seen: {GUEST_MARKER}"));
+        steps.push("last serial lines:\n".to_string() + &tail);
+        steps.push("boot-linux OK: guest Linux executed under the hypervisor".to_string());
+        Ok(steps.join("\n"))
+    } else {
+        Err(format!(
+            "{}\nmarker {GUEST_MARKER} NOT seen within {}s\nlast serial lines:\n{}",
+            steps.join("\n"),
+            timeout.as_secs(),
+            tail
+        )
+        .into())
+    }
+}
+
 /// Render a command line (binary + args) for display, quoting args with spaces.
 pub fn render_command_line(binary: &Path, args: &[String]) -> String {
     let mut parts = vec![binary.to_string_lossy().into_owned()];
@@ -266,6 +471,7 @@ pub fn render_command_line(binary: &Path, args: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::QemuConfig;
+    use std::path::PathBuf;
 
     #[test]
     fn args_contain_accel_memory_and_qmp() {
@@ -290,11 +496,44 @@ mod tests {
             smp: 8,
             qmp_port: 5555,
             headless: false,
+            ..QemuConfig::default()
         };
         let joined = cfg.build_args().join(" ");
         assert!(joined.contains("-accel kvm"), "args: {joined}");
         assert!(joined.contains("-m 8192"), "args: {joined}");
         assert!(joined.contains("-display sdl"), "args: {joined}");
         assert!(joined.contains(":5555"), "args: {joined}");
+    }
+
+    #[test]
+    fn args_include_guest_boot_when_configured() {
+        let cfg = QemuConfig {
+            kernel: Some(PathBuf::from("images/vmlinuz-virt")),
+            initrd: Some(PathBuf::from("images/initramfs-busybox.cpio.gz")),
+            append: Some("console=ttyS0 panic=-1".to_string()),
+            serial_log: Some(PathBuf::from("images/linux-boot.log")),
+            no_reboot: true,
+            ..QemuConfig::default()
+        };
+        let joined = cfg.build_args().join(" ");
+        assert!(joined.contains("-kernel images/vmlinuz-virt"), "args: {joined}");
+        assert!(
+            joined.contains("-initrd images/initramfs-busybox.cpio.gz"),
+            "args: {joined}"
+        );
+        assert!(
+            joined.contains("-append \"console=ttyS0 panic=-1\"") || joined.contains("-append console=ttyS0 panic=-1"),
+            "args: {joined}"
+        );
+        assert!(
+            joined.contains("file:images/linux-boot.log"),
+            "args: {joined}"
+        );
+        assert!(joined.contains("-no-reboot"), "args: {joined}");
+        // And the plain default (smoke) config must not grow guest args.
+        let plain = QemuConfig::default().build_args().join(" ");
+        assert!(!plain.contains("-kernel"), "args: {plain}");
+        assert!(!plain.contains("-serial"), "args: {plain}");
+        assert!(!plain.contains("-no-reboot"), "args: {plain}");
     }
 }

@@ -13,8 +13,13 @@ macOS (`hvf`) later. Not a finished product; see the tiers below.
 - [x] **Phase 1 — QEMU supervisor** (`src/supervisor.rs`): locate
       `qemu-system-x86_64`, build launch args, dry-run `plan`, and `smoke`
       (spawn QEMU under WHPX with no guest, QMP status/version check, clean
-      quit). Next: boot an actual guest.
-- [ ] **Phase 2 — Android boot**: guest disk images, headless boot, `adb`.
+      quit).
+- [x] **Phase 2a — tiny Linux boot** (`boot-linux`): boot an Alpine
+      `linux-virt` kernel + BusyBox initramfs (`scripts/prepare-linux-smoke.py`
+      builds them into `images/`), capture the serial log, PASS iff the
+      guest `/init` prints its sentinel marker and powers off. Proves guest
+      code actually executes under WHPX/KVM/HVF.
+- [ ] **Phase 2b — Android boot**: guest disk images, headless boot, `adb`.
 - [ ] **Phase 3 — display + input**: SDL window, screenshots via QMP.
 - [ ] **Phase 4 — FGO investigation**: install the APK (supplied by you),
       classify the outcome from logcat.
@@ -26,6 +31,9 @@ cargo run -- probe            # human-readable report
 cargo run -- probe --json     # machine-readable report
 cargo run -- check-qemu       # find QEMU + version
 cargo run -- plan             # dry-run: print the QEMU command line
+cargo run -- smoke            # spawn QEMU (no guest), QMP check, clean quit
+python scripts/prepare-linux-smoke.py   # fetch tiny Linux guest into images/
+cargo run -- boot-linux       # boot it headless; PASS = serial-log marker seen
 cargo test                    # unit tests (accel selection, QEMU args)
 ```
 

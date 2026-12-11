@@ -1,5 +1,7 @@
 /target
+/images/
 *.qcow2
 *.img
+*.iso
 userdata*/
 *.log
