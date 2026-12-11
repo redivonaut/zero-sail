@@ -28,9 +28,10 @@ macOS (`hvf`) later. Not a finished product; see the tiers below.
       routing ignores the main table, so the harness types setup commands
       into the root serial-console shell over a TCP socket (static
       10.0.2.15, routes into `legacy_*`/`1004` tables, adbd on TCP 5555).
-- [ ] **Phase 3 — display + input**: SDL window, screenshots via QMP.
-      *Interim:* headless QMP screendumps + adb `input` driving already work
-      and cover research needs; a live window (SDL/VNC) is still TODO.
+- [x] **Phase 3 — display + input**: SDL window (`--window` on
+      `boot-android`/`fgo-test`/`smoke`; verified via `smoke --window`),
+      plus headless QMP screendumps + adb `input` driving, which remains
+      the automated research path. VNC not implemented.
 - [x] **Phase 2c — persistent `/data`** (`DATA=/dev/sda1`): the initrd
       mounts `DATA=` verbatim and never formats, so on first use the harness
       boots the Phase 2a Alpine guest as a one-shot formatter
@@ -112,6 +113,7 @@ cargo run -- probe --json     # machine-readable report
 cargo run -- check-qemu       # find QEMU + version
 cargo run -- plan             # dry-run: print the QEMU command line
 cargo run -- smoke            # spawn QEMU (no guest), QMP check, clean quit
+cargo run -- smoke --window   # same, with an SDL window (Phase 3)
 python scripts/prepare-linux-smoke.py   # fetch tiny Linux guest into images/
 cargo run -- boot-linux       # boot it headless; PASS = serial-log marker seen
 python scripts/prepare-android.py       # fetch Android-x86 9.0-r2 ISO + kernel/initrd

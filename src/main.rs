@@ -95,6 +95,11 @@ fn parse_config_args(args: &[String], mut cfg: QemuConfig) -> QemuConfig {
                 }
                 i += 1;
             }
+            "--window" => {
+                // SDL window instead of headless display (interactive use;
+                // screendump-driven runs stay the default).
+                cfg.headless = false;
+            }
             _ => {}
         }
         i += 1;
