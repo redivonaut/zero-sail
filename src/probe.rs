@@ -235,7 +235,7 @@ pub fn run() -> ProbeReport {
 }
 
 pub fn print_human(r: &ProbeReport) {
-    println!("== fgo-emu hardware probe ==");
+    println!("== zero-sail hardware probe ==");
     println!("OS:            {} {} ({})", r.os_name, r.os_version, r.os);
     println!("Arch:          {}", r.arch);
     println!("CPU:           {} ({} logical)", r.cpu_brand, r.logical_cpus);

@@ -1,8 +1,8 @@
 [package]
-name = "fgo-emu"
+name = "zero-sail"
 version = "0.1.0"
 edition = "2021"
-description = "Research prototype: Rust supervisor/launcher for running FGO's Android APK under QEMU (WHPX/KVM/HVF)"
+description = "Zero Sail — research prototype: Rust supervisor/launcher for running FGO's Android APK under QEMU (WHPX/KVM/HVF)"
 license = "MIT OR Apache-2.0"
 
 [dependencies]

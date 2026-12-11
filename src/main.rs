@@ -6,28 +6,40 @@ use std::process::ExitCode;
 use supervisor::QemuConfig;
 
 const USAGE: &str = "\
-fgo-emu — research prototype: run FGO under QEMU from Rust
+zero-sail — research prototype: run FGO under QEMU from Rust
 
 USAGE:
-  fgo-emu probe [--json]     Hardware/OS probe; recommends a QEMU accelerator
-  fgo-emu check-qemu         Locate qemu-system-x86_64 and print its version
-  fgo-emu plan [--accel A] [--memory MB] [--smp N]
+  zero-sail probe [--json]     Hardware/OS probe; recommends a QEMU accelerator
+  zero-sail check-qemu         Locate qemu-system-x86_64 and print its version
+  zero-sail plan [--accel A] [--memory MB] [--smp N]
                              Print the QEMU command line that would be run (dry run)
-  fgo-emu smoke [--accel A] [--memory MB] [--smp N]
+  zero-sail smoke [--accel A] [--memory MB] [--smp N]
                              Spawn QEMU (no guest), QMP status check, clean quit
-  fgo-emu boot-linux [--kernel P] [--initrd P] [--serial-log P] [--append S]
+  zero-sail boot-linux [--kernel P] [--initrd P] [--serial-log P] [--append S]
                              [--timeout SECS] [--accel A] [--memory MB] [--smp N]
                              Boot tiny Linux guest; PASS iff its init prints
                              the success marker to the serial log (Phase 2a).
                              Defaults: images/vmlinuz-virt,
                              images/initramfs-busybox.cpio.gz (prepare with
                              `python scripts/prepare-linux-smoke.py`)
-  fgo-emu help               This text
+  zero-sail boot-android [--timeout SECS] [--kernel P] [--initrd P]
+                             [--cdrom P] [--disk P] [--serial-log P]
+                             [--screendump P] [--append S] [--adb-port N]
+                             [--net-device D] [--accel A] [--memory MB]
+                             [--smp N] [--cpu C] [--machine M]
+                             Boot Android-x86 9 live image headlessly;
+                             PASS iff adb reports sys.boot_completed=1
+                             (QMP screendump captured either way).
+                             Defaults: images/android-x86/{kernel,initrd.img},
+                             images/android-x86_64-9.0-r2.iso (prepare with
+                             `python scripts/prepare-android.py`)
+  zero-sail help               This text
 
 With no subcommand, `probe` runs.
 ";
 
-/// Parse `--accel`, `--memory`, `--smp` flags (args[0] is the subcommand).
+/// Parse `--accel`, `--memory`, `--smp`, `--cpu`, `--machine` flags
+/// (args[0] is the subcommand). Unknown flags are ignored here.
 fn parse_config_args(args: &[String], mut cfg: QemuConfig) -> QemuConfig {
     let mut i = 1;
     while i < args.len() {
@@ -36,6 +48,18 @@ fn parse_config_args(args: &[String], mut cfg: QemuConfig) -> QemuConfig {
             "--accel" => {
                 if let Some(v) = next {
                     cfg.accel = v.clone();
+                }
+                i += 1;
+            }
+            "--cpu" => {
+                if let Some(v) = next {
+                    cfg.cpu = Some(v.clone());
+                }
+                i += 1;
+            }
+            "--machine" => {
+                if let Some(v) = next {
+                    cfg.machine = Some(v.clone());
                 }
                 i += 1;
             }
@@ -84,7 +108,7 @@ fn main() -> ExitCode {
             None => {
                 eprintln!("qemu-system-x86_64 not found.");
                 eprintln!("Install QEMU:");
-                eprintln!("  Windows : https://www.qemu.org/download/#windows (add C:\\Program Files\\qemu to PATH, or set FGO_EMU_QEMU)");
+                eprintln!("  Windows : https://www.qemu.org/download/#windows (add C:\\Program Files\\qemu to PATH, or set ZERO_SAIL_QEMU)");
                 eprintln!("  Linux   : apt install qemu-system-x86");
                 eprintln!("  macOS   : brew install qemu");
                 ExitCode::FAILURE
@@ -192,6 +216,115 @@ fn main() -> ExitCode {
                 }
                 Err(e) => {
                     eprintln!("boot-linux FAILED: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "boot-android" => {
+            let mut cfg = QemuConfig {
+                accel: probe::run().recommended_accel,
+                memory_mb: 4096,
+                smp: 4,
+                machine: Some("q35".to_string()),
+                // NOTE: -cpu host/max under WHPX on this QEMU build fails with
+                // "failed to get xsave state" / "Unexpected VP exit code 4"
+                // once the guest uses XSAVE/AVX. qemu64 (no XSAVE exposure)
+                // boots Android-x86 cleanly. Override with --cpu if desired.
+                cpu: Some("qemu64".to_string()),
+                kernel: Some(PathBuf::from("images/android-x86/kernel")),
+                initrd: Some(PathBuf::from("images/android-x86/initrd.img")),
+                append: Some(
+                    "root=/dev/ram0 console=ttyS0,115200 loglevel=7 SETUPWIZARD=0".to_string(),
+                ),
+                serial_log: Some(PathBuf::from("images/android-boot.log")),
+                cdrom: Some(PathBuf::from("images/android-x86_64-9.0-r2.iso")),
+                disk: Some(PathBuf::from("images/android-data.qcow2")),
+                adb_hostfwd_port: Some(5555),
+                net_device: Some("virtio-net-pci".to_string()),
+                ..QemuConfig::default()
+            };
+            cfg = parse_config_args(&args, cfg);
+            let mut timeout_secs: u64 = 180;
+            let mut screendump = PathBuf::from("images/android-boot.png");
+            let mut i = 1;
+            while i < args.len() {
+                let next = args.get(i + 1);
+                match args[i].as_str() {
+                    "--timeout" => {
+                        if let Some(v) = next {
+                            timeout_secs = v.parse().unwrap_or(timeout_secs);
+                        }
+                        i += 1;
+                    }
+                    "--kernel" => {
+                        if let Some(v) = next {
+                            cfg.kernel = Some(PathBuf::from(v));
+                        }
+                        i += 1;
+                    }
+                    "--initrd" => {
+                        if let Some(v) = next {
+                            cfg.initrd = Some(PathBuf::from(v));
+                        }
+                        i += 1;
+                    }
+                    "--cdrom" => {
+                        if let Some(v) = next {
+                            cfg.cdrom = Some(PathBuf::from(v));
+                        }
+                        i += 1;
+                    }
+                    "--disk" => {
+                        if let Some(v) = next {
+                            cfg.disk = Some(PathBuf::from(v));
+                        }
+                        i += 1;
+                    }
+                    "--serial-log" => {
+                        if let Some(v) = next {
+                            cfg.serial_log = Some(PathBuf::from(v));
+                        }
+                        i += 1;
+                    }
+                    "--screendump" => {
+                        if let Some(v) = next {
+                            screendump = PathBuf::from(v);
+                        }
+                        i += 1;
+                    }
+                    "--append" => {
+                        if let Some(v) = next {
+                            cfg.append = Some(v.clone());
+                        }
+                        i += 1;
+                    }
+                    "--adb-port" => {
+                        if let Some(v) = next {
+                            cfg.adb_hostfwd_port = v.parse().ok();
+                        }
+                        i += 1;
+                    }
+                    "--net-device" => {
+                        if let Some(v) = next {
+                            cfg.net_device = Some(v.clone());
+                        }
+                        i += 1;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            match supervisor::run_android_boot(
+                &cfg,
+                std::time::Duration::from_secs(timeout_secs),
+                &screendump,
+            ) {
+                Ok(summary) => {
+                    println!("{summary}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("boot-android FAILED: {e}");
                     ExitCode::FAILURE
                 }
             }

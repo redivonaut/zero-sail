@@ -1,7 +1,9 @@
 //! QEMU supervisor: locate QEMU, build its command line, spawn it, and
 //! drive it over QMP. The `smoke` subcommand proves QEMU itself starts;
 //! `boot-linux` (Phase 2a) proves guest code actually executes by booting
-//! a tiny kernel+initramfs and checking its serial log for a sentinel.
+//! a tiny kernel+initramfs and checking its serial log for a sentinel;
+//! `boot-android` (Phase 2b) boots an Android-x86 live image via direct
+//! kernel boot and verifies it through adb + a QMP screendump.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
@@ -25,6 +27,19 @@ pub struct QemuConfig {
     /// -no-reboot: a guest reboot (e.g. panic=-1) exits QEMU instead of
     /// rebooting. Poweroff exits regardless.
     pub no_reboot: bool,
+    /// -cpu / -M machine type; None leaves QEMU defaults.
+    pub cpu: Option<String>,
+    pub machine: Option<String>,
+    /// ISO attached as IDE CD-ROM (Android-x86 Live CD: initramfs finds
+    /// system.sfs on it).
+    pub cdrom: Option<PathBuf>,
+    /// IDE hard disk (qcow2). Auto-created by run_android_boot if missing.
+    pub disk: Option<PathBuf>,
+    /// If set, user-mode networking with hostfwd tcp::<port>-:5555 so the
+    /// host can `adb connect 127.0.0.1:<port>`.
+    pub adb_hostfwd_port: Option<u16>,
+    /// NIC device model for the user netdev (default virtio-net-pci).
+    pub net_device: Option<String>,
 }
 
 impl Default for QemuConfig {
@@ -40,6 +55,12 @@ impl Default for QemuConfig {
             append: None,
             serial_log: None,
             no_reboot: false,
+            cpu: None,
+            machine: None,
+            cdrom: None,
+            disk: None,
+            adb_hostfwd_port: None,
+            net_device: None,
         }
     }
 }
@@ -81,6 +102,35 @@ impl QemuConfig {
             args.push("-serial".to_string());
             args.push(format!("file:{}", log.display()));
         }
+        if let Some(machine) = &self.machine {
+            args.push("-M".to_string());
+            args.push(machine.clone());
+        }
+        if let Some(cpu) = &self.cpu {
+            args.push("-cpu".to_string());
+            args.push(cpu.clone());
+        }
+        if let Some(cdrom) = &self.cdrom {
+            args.push("-drive".to_string());
+            args.push(format!(
+                "file={},media=cdrom,if=ide,index=2,readonly=on",
+                cdrom.display()
+            ));
+        }
+        if let Some(disk) = &self.disk {
+            args.push("-drive".to_string());
+            args.push(format!(
+                "file={},if=ide,index=0,format=qcow2",
+                disk.display()
+            ));
+        }
+        if let Some(port) = self.adb_hostfwd_port {
+            args.push("-netdev".to_string());
+            args.push(format!("user,id=n0,hostfwd=tcp::{port}-:5555"));
+            args.push("-device".to_string());
+            let dev = self.net_device.as_deref().unwrap_or("virtio-net-pci");
+            args.push(format!("{dev},netdev=n0"));
+        }
         args
     }
 }
@@ -100,12 +150,15 @@ fn version_of(candidate: &Path) -> Option<String> {
     text.lines().next().map(|s| s.trim().to_string())
 }
 
-/// Locate qemu-system-x86_64: $FGO_EMU_QEMU, then PATH, then common install dirs.
+/// Locate qemu-system-x86_64: $ZERO_SAIL_QEMU (or legacy $FGO_EMU_QEMU),
+/// then PATH, then common install dirs.
 pub fn locate_qemu() -> Option<QemuInfo> {
     let mut candidates: Vec<PathBuf> = Vec::new();
 
-    if let Ok(p) = std::env::var("FGO_EMU_QEMU") {
-        candidates.push(PathBuf::from(p));
+    for var in ["ZERO_SAIL_QEMU", "FGO_EMU_QEMU"] {
+        if let Ok(p) = std::env::var(var) {
+            candidates.push(PathBuf::from(p));
+        }
     }
 
     let exe_name = if cfg!(windows) {
@@ -192,6 +245,33 @@ impl QmpClient {
             return Err("QMP connection closed".into());
         }
         Ok(serde_json::from_str(&line)?)
+    }
+
+    /// Execute a QMP command with arguments, skipping async events,
+    /// returning the `return` value.
+    pub fn execute_with_args(
+        &mut self,
+        command: &str,
+        arguments: serde_json::Value,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        writeln!(
+            self.writer,
+            "{}",
+            serde_json::json!({"execute": command, "arguments": arguments})
+        )?;
+        self.writer.flush()?;
+        loop {
+            let msg = self.read_message()?;
+            if msg.get("event").is_some() {
+                continue;
+            }
+            if let Some(v) = msg.get("return") {
+                return Ok(v.clone());
+            }
+            if let Some(e) = msg.get("error") {
+                return Err(format!("QMP {command} failed: {e}").into());
+            }
+        }
     }
 
     /// Execute a QMP command, skipping async events, returning the `return` value.
@@ -285,7 +365,7 @@ pub fn run_smoke(cfg: &QemuConfig) -> Result<String, Box<dyn std::error::Error>>
 
 /// Sentinel printed by the test initramfs's /init on the serial console.
 /// Its presence in the serial log is the Phase 2a pass criterion.
-pub const GUEST_MARKER: &str = "FGO-EMU-GUEST-MARKER-OK";
+pub const GUEST_MARKER: &str = "ZERO-SAIL-GUEST-MARKER-OK";
 
 fn read_log(path: &Path) -> String {
     match std::fs::read(path) {
@@ -455,6 +535,365 @@ pub fn run_linux_boot(
     }
 }
 
+/// Run a command capturing combined output, killing it after `timeout`.
+/// Returns (exit status, stdout+stderr) or None if it timed out / failed to start.
+fn run_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> Option<(std::process::ExitStatus, String)> {
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_status)) => {
+                let out = child.wait_with_output().ok()?;
+                let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+                text.push_str(&String::from_utf8_lossy(&out.stderr));
+                return Some((out.status, text));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Locate adb: $ZERO_SAIL_ADB (or legacy $FGO_EMU_ADB), then PATH, then the
+/// winget Platform-Tools install.
+pub fn locate_adb() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for var in ["ZERO_SAIL_ADB", "FGO_EMU_ADB"] {
+        if let Ok(p) = std::env::var(var) {
+            candidates.push(PathBuf::from(p));
+        }
+    }
+    candidates.push(PathBuf::from(if cfg!(windows) { "adb.exe" } else { "adb" }));
+    if cfg!(windows) {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let pkgs = Path::new(&local).join(r"Microsoft\WinGet\Packages");
+            if let Ok(entries) = std::fs::read_dir(&pkgs) {
+                for e in entries.flatten() {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if name.starts_with("Google.PlatformTools") {
+                        candidates.push(e.path().join(r"platform-tools\adb.exe"));
+                    }
+                }
+            }
+        }
+    }
+    candidates
+        .into_iter()
+        .find(|c| version_of(c).is_some())
+}
+
+fn adb_run(adb: &Path, args: &[&str], timeout: Duration) -> Option<String> {
+    let mut cmd = Command::new(adb);
+    cmd.args(args);
+    run_with_timeout(&mut cmd, timeout).map(|(_status, out)| out)
+}
+
+/// Create a fresh qcow2 disk image with qemu-img (sibling of the QEMU binary
+/// when available). No-op if the image already exists.
+fn ensure_qcow2(
+    qemu_binary: &Path,
+    disk: &Path,
+    size: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if disk.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = disk.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let img_name = if cfg!(windows) { "qemu-img.exe" } else { "qemu-img" };
+    let sibling = qemu_binary
+        .parent()
+        .map(|p| p.join(img_name))
+        .filter(|p| p.exists());
+    let mut cmd = Command::new(sibling.unwrap_or_else(|| PathBuf::from(img_name)));
+    cmd.args(["create", "-f", "qcow2"])
+        .arg(disk)
+        .arg(size);
+    match run_with_timeout(&mut cmd, Duration::from_secs(30)) {
+        Some((status, _)) if status.success() => Ok(()),
+        Some((status, out)) => Err(format!("qemu-img create failed ({status}): {out}").into()),
+        None => Err("qemu-img create timed out or could not start".into()),
+    }
+}
+
+/// Serial-log lines worth surfacing from the flood of kernel messages.
+fn boot_highlights(log: &str) -> Vec<String> {
+    const NEEDLES: &[&str] = &[
+        "Android-x86",
+        "system.sfs",
+        "Run /init",
+        "init: starting service",
+        "servicemanager",
+        "zygote",
+        "bootanim",
+        "Bootanim",
+        "PowerManagerService",
+        "panic",
+        "Kernel panic",
+        "FATAL",
+        "failed to mount",
+        "No such file",
+    ];
+    let hits: Vec<String> = log
+        .lines()
+        .filter(|l| NEEDLES.iter().any(|n| l.contains(n)))
+        .map(|l| format!("  | {l}"))
+        .collect();
+    let start = hits.len().saturating_sub(25);
+    hits[start..].to_vec()
+}
+
+/// Phase 2b: boot the Android-x86 live image headlessly (direct -kernel
+/// boot; ISO attached as CD-ROM for system.sfs; blank IDE disk created on
+/// first run) and verify Android reached userspace by polling adb for
+/// `sys.boot_completed=1` over the user-net hostfwd. A QMP screendump is
+/// captured before shutdown either way. PASS (Ok) iff boot_completed==1;
+/// otherwise the error carries the classification evidence (serial
+/// highlights, screendump path, adb output).
+pub fn run_android_boot(
+    cfg: &QemuConfig,
+    timeout: Duration,
+    screendump: &Path,
+) -> Result<String, Box<dyn std::error::Error>> {
+    for (label, path) in [
+        ("kernel", cfg.kernel.as_ref()),
+        ("initrd", cfg.initrd.as_ref()),
+        ("cdrom ISO", cfg.cdrom.as_ref()),
+    ] {
+        match path {
+            Some(p) if p.exists() => {}
+            Some(p) => {
+                return Err(format!(
+                    "{label} not found: {} (prepare it with: python scripts/prepare-android.py)",
+                    p.display()
+                )
+                .into())
+            }
+            None => return Err(format!("boot-android requires a {label} path").into()),
+        }
+    }
+
+    let mut cfg = cfg.clone();
+    if cfg.serial_log.is_none() {
+        cfg.serial_log = Some(PathBuf::from("images/android-boot.log"));
+    }
+    let serial_log = cfg.serial_log.clone().unwrap();
+    if let Some(parent) = serial_log.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let _ = std::fs::remove_file(&serial_log);
+
+    let info = locate_qemu()
+        .ok_or("qemu-system-x86_64 not found (see `check-qemu` for install hints)")?;
+    let mut steps = vec![format!(
+        "launching {} (-accel {}, -m {} MiB, -smp {}, cpu {}, machine {})",
+        info.path.display(),
+        cfg.accel,
+        cfg.memory_mb,
+        cfg.smp,
+        cfg.cpu.as_deref().unwrap_or("default"),
+        cfg.machine.as_deref().unwrap_or("default")
+    )];
+
+    if let Some(disk) = cfg.disk.clone() {
+        ensure_qcow2(&info.path, &disk, "16G")?;
+        steps.push(format!("data disk: {} (16G qcow2, created if absent)", disk.display()));
+    }
+
+    let mut child = spawn_qemu(&info.path, &cfg)?;
+    let start = Instant::now();
+    let deadline = start + timeout;
+
+    // Poll adb for sys.boot_completed; Android-x86 silences printk in
+    // normal mode, so adb (once Ethernet DHCP + adbd are up) is the signal.
+    let adb = locate_adb();
+    let adb_port = cfg.adb_hostfwd_port.unwrap_or(5555);
+    let adb_addr = format!("127.0.0.1:{adb_port}");
+    let mut boot_completed = false;
+    let mut release = String::new();
+    let mut model = String::new();
+    let mut last_prop = String::new();
+    if let Some(adb_bin) = &adb {
+        let mut next_attempt = start + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            if let Ok(Some(status)) = child.try_wait() {
+                steps.push(format!("QEMU exited early ({status})"));
+                break;
+            }
+            if Instant::now() >= next_attempt {
+                let _ = adb_run(adb_bin, &["connect", &adb_addr], Duration::from_secs(5));
+                if let Some(prop) = adb_run(
+                    adb_bin,
+                    &["-s", &adb_addr, "shell", "getprop", "sys.boot_completed"],
+                    Duration::from_secs(5),
+                ) {
+                    last_prop = prop.trim().to_string();
+                    if last_prop == "1" {
+                        boot_completed = true;
+                        release = adb_run(
+                            adb_bin,
+                            &["-s", &adb_addr, "shell", "getprop", "ro.build.version.release"],
+                            Duration::from_secs(5),
+                        )
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_default();
+                        model = adb_run(
+                            adb_bin,
+                            &["-s", &adb_addr, "shell", "getprop", "ro.product.model"],
+                            Duration::from_secs(5),
+                        )
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_default();
+                        break;
+                    }
+                }
+                next_attempt = Instant::now() + Duration::from_secs(10);
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    } else {
+        steps.push("WARNING: adb not found; cannot poll boot_completed (install platform-tools)".to_string());
+        // Still give the guest the full window before screendump/shutdown.
+        while Instant::now() < deadline {
+            if let Ok(Some(status)) = child.try_wait() {
+                steps.push(format!("QEMU exited early ({status})"));
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+    let elapsed = start.elapsed().as_secs();
+
+    // Screendump (PNG preferred, PPM fallback) + adb snapshot, before shutdown.
+    let mut screendump_info = "not captured (QEMU not running)".to_string();
+    let mut adb_devices = String::new();
+    if let Ok(None) = child.try_wait() {
+        if let Ok(mut qmp) = QmpClient::connect(cfg.qmp_port, &mut child) {
+            let _ = qmp.execute("qmp_capabilities");
+            let abs = if screendump.is_absolute() {
+                screendump.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .unwrap_or_else(|_| PathBuf::from("."))
+                    .join(screendump)
+            };
+            match qmp.execute_with_args(
+                "screendump",
+                serde_json::json!({"filename": abs.display().to_string(), "format": "png"}),
+            ) {
+                Ok(_) => {
+                    screendump_info = format!("{} ({} bytes)", abs.display(), size_of(&abs));
+                }
+                Err(e) => {
+                    let ppm = abs.with_extension("ppm");
+                    match qmp.execute_with_args(
+                        "screendump",
+                        serde_json::json!({"filename": ppm.display().to_string(), "format": "ppm"}),
+                    ) {
+                        Ok(_) => {
+                            screendump_info =
+                                format!("{} ({} bytes, PPM)", ppm.display(), size_of(&ppm));
+                        }
+                        Err(e2) => {
+                            screendump_info = format!("failed: {e} / {e2}");
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(adb_bin) = &adb {
+            if let Some(out) = adb_run(adb_bin, &["devices"], Duration::from_secs(5)) {
+                adb_devices = out.trim().to_string();
+            }
+        }
+    }
+
+    // Shutdown: ACPI powerdown first, then QMP quit, then kill.
+    let mut exited = wait_for_exit(&mut child, Duration::from_secs(1));
+    if exited.is_none() {
+        if let Ok(mut qmp) = QmpClient::connect(cfg.qmp_port, &mut child) {
+            let _ = qmp.execute("qmp_capabilities");
+            let _ = qmp.execute("system_powerdown");
+        }
+        exited = wait_for_exit(&mut child, Duration::from_secs(10));
+    }
+    if exited.is_none() {
+        let _ = try_qmp_quit(&cfg, &mut child);
+        exited = wait_for_exit(&mut child, Duration::from_secs(5));
+    }
+    if exited.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+        steps.push("killed QEMU (no clean shutdown)".to_string());
+    }
+
+    let log = read_log(&serial_log);
+    steps.push(format!(
+        "waited {elapsed}s; sys.boot_completed='{}'{}",
+        last_prop,
+        if release.is_empty() {
+            String::new()
+        } else {
+            format!(" (Android {release}, {model})")
+        }
+    ));
+    steps.push(format!("screendump: {screendump_info}"));
+    if !adb_devices.is_empty() {
+        steps.push(format!("adb devices:\n{adb_devices}"));
+    }
+    steps.push(format!("serial log: {} ({} lines)", serial_log.display(), log.lines().count()));
+    let highlights = boot_highlights(&log);
+    if !highlights.is_empty() {
+        steps.push(format!("serial highlights (last {}):\n{}", highlights.len(), highlights.join("\n")));
+    }
+    let tail = log_tail(&log, 10);
+    if !tail.is_empty() {
+        steps.push(format!("serial tail:\n{tail}"));
+    }
+    match exited {
+        Some(status) => steps.push(format!("QEMU exited ({status})")),
+        None => steps.push("QEMU did not exit".to_string()),
+    }
+
+    if boot_completed {
+        steps.push(
+            "boot-android OK: Android booted (sys.boot_completed=1 over adb); Tier S reached"
+                .to_string(),
+        );
+        Ok(steps.join("\n"))
+    } else {
+        Err(format!(
+            "{}\nboot-android NOT COMPLETE: sys.boot_completed never became 1 within {}s (last='{}'). \
+             See screendump/serial log above to classify (graphics? Ethernet/adbd? init failure?)",
+            steps.join("\n"),
+            timeout.as_secs(),
+            last_prop
+        )
+        .into())
+    }
+}
+
+fn size_of(p: &Path) -> u64 {
+    std::fs::metadata(p).map(|m| m.len()).unwrap_or(0)
+}
+
 /// Render a command line (binary + args) for display, quoting args with spaces.
 pub fn render_command_line(binary: &Path, args: &[String]) -> String {
     let mut parts = vec![binary.to_string_lossy().into_owned()];
@@ -535,5 +974,37 @@ mod tests {
         assert!(!plain.contains("-kernel"), "args: {plain}");
         assert!(!plain.contains("-serial"), "args: {plain}");
         assert!(!plain.contains("-no-reboot"), "args: {plain}");
+        assert!(!plain.contains("-cdrom"), "args: {plain}");
+        assert!(!plain.contains("-drive"), "args: {plain}");
+        assert!(!plain.contains("-netdev"), "args: {plain}");
+    }
+
+    #[test]
+    fn args_include_android_devices_when_configured() {
+        let cfg = QemuConfig {
+            machine: Some("q35".to_string()),
+            cpu: Some("max".to_string()),
+            cdrom: Some(PathBuf::from("images/android-x86_64-9.0-r2.iso")),
+            disk: Some(PathBuf::from("images/android-data.qcow2")),
+            adb_hostfwd_port: Some(5555),
+            net_device: Some("virtio-net-pci".to_string()),
+            ..QemuConfig::default()
+        };
+        let joined = cfg.build_args().join(" ");
+        assert!(joined.contains("-M q35"), "args: {joined}");
+        assert!(joined.contains("-cpu max"), "args: {joined}");
+        assert!(
+            joined.contains("file=images/android-x86_64-9.0-r2.iso,media=cdrom,if=ide,index=2"),
+            "args: {joined}"
+        );
+        assert!(
+            joined.contains("file=images/android-data.qcow2,if=ide,index=0,format=qcow2"),
+            "args: {joined}"
+        );
+        assert!(
+            joined.contains("hostfwd=tcp::5555-:5555"),
+            "args: {joined}"
+        );
+        assert!(joined.contains("virtio-net-pci,netdev=n0"), "args: {joined}");
     }
 }

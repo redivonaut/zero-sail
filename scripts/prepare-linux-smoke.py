@@ -7,7 +7,7 @@ Downloads (stdlib only, no third-party packages):
   * A static BusyBox binary from busybox.net.
 
 Then builds `images/initramfs-busybox.cpio.gz`: a minimal initramfs whose
-/init mounts /proc, prints the FGO-EMU-GUEST-MARKER-OK sentinel on the
+/init mounts /proc, prints the ZERO-SAIL-GUEST-MARKER-OK sentinel on the
 serial console, prints `uname -a`, and powers off. The Rust supervisor
 (`fgo-emu boot-linux`) boots it under WHPX/KVM/HVF and PASSes iff it sees
 the sentinel in the serial log.
@@ -30,17 +30,17 @@ ALPINE_REPO = "https://dl-cdn.alpinelinux.org/alpine/v3.21/main/x86_64"
 BUSYBOX_URL = (
     "https://busybox.net/downloads/binaries/1.35.0-x86_64-linux-musl/busybox"
 )
-MARKER = "FGO-EMU-GUEST-MARKER-OK"
+MARKER = "ZERO-SAIL-GUEST-MARKER-OK"
 
 INIT_SCRIPT = b"""#!/bin/sh
 /bin/busybox mount -t proc proc /proc
 /bin/busybox mount -t sysfs sysfs /sys 2>/dev/null
-echo "FGO-EMU-GUEST-MARKER-BEGIN"
+echo "ZERO-SAIL-GUEST-MARKER-BEGIN"
 /bin/busybox uname -a
-echo "FGO-EMU-GUEST-MARKER-OK"
+echo "ZERO-SAIL-GUEST-MARKER-OK"
 /bin/busybox sync
 /bin/busybox poweroff -f
-echo "FGO-EMU-POWEROFF-FAILED retrying"
+echo "ZERO-SAIL-POWEROFF-FAILED retrying"
 /bin/busybox sleep 5
 /bin/busybox poweroff -f
 while true; do /bin/busybox sleep 60; done

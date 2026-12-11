@@ -1,4 +1,4 @@
-# fgo-emu (research prototype)
+# Zero Sail (zero-sail) — research prototype
 
 A Rust supervisor/launcher exploring how far the Fate/Grand Order Android APK
 gets under a general-purpose emulator on PC — and exactly where/why it blocks.
@@ -20,6 +20,12 @@ macOS (`hvf`) later. Not a finished product; see the tiers below.
       guest `/init` prints its sentinel marker and powers off. Proves guest
       code actually executes under WHPX/KVM/HVF.
 - [ ] **Phase 2b — Android boot**: guest disk images, headless boot, `adb`.
+      *In progress:* Android-x86 9.0-r2 live-boots headlessly to the Android
+      UI under WHPX (direct kernel boot + ISO CD-ROM, `scripts/prepare-android.py`;
+      `-cpu` must stay `qemu64` — `host`/`max` trip a WHPX XSAVE bug). Remaining
+      blocker: guest Ethernet/adbd — `adb` over the user-net hostfwd stays
+      `device offline` with both virtio-net and e1000, so `sys.boot_completed`
+      can't be polled yet (screendump + serial log evidence instead).
 - [ ] **Phase 3 — display + input**: SDL window, screenshots via QMP.
 - [ ] **Phase 4 — FGO investigation**: install the APK (supplied by you),
       classify the outcome from logcat.
@@ -48,7 +54,7 @@ cargo test                    # unit tests (accel selection, QEMU args)
 
 ## Prerequisites (Phase 1+)
 
-- QEMU (`qemu-system-x86_64` on PATH, or set `FGO_EMU_QEMU` to its path)
+- QEMU (`qemu-system-x86_64` on PATH, or set `ZERO_SAIL_QEMU` to its path)
 - Android platform-tools (`adb`)
 - On Windows: the `HypervisorPlatform` optional feature, checked elevated:
 
