@@ -1,0 +1,139 @@
+# Troubleshooting
+
+Symptom → cause → fix/diagnostic, from README and code evidence only.
+Where a fix is recorded, it is already the harness default; this page
+explains the signature so a recurrence is recognisable. Phase 4
+evidence is not restated — see
+[README Phase 4 results](../README.md#phase-4-results-so-far).
+
+## WHPX crashes with `-cpu host` or `max` (xsave / VP exit)
+
+- **Symptom:** QEMU fails with `failed to get xsave state` /
+  `Unexpected VP exit code 4` once the guest uses XSAVE/AVX.
+- **Cause:** A WHPX XSAVE bug on this host/QEMU build (comment in
+  `src/main.rs`): `-cpu host`/`max` expose XSAVE state WHPX mishandles.
+- **Fix:** Keep the default `-cpu qemu64` (no XSAVE exposure) for
+  `boot-android`/`fgo-test`. Use `cargo run -- plan` to inspect the
+  exact command line before overriding `--cpu`.
+
+## `ndk_translation` kHasF16C abort, and SIGILL with VEX (Bliss 16)
+
+- **Symptom:** Under WHPX, the arm64 bundle aborts with
+  `CHECK failed: HostPlatform::kHasF16C`; adding
+  `+f16c/+sse4.2/+avx/+xsave` via `-cpu` changes the failure to SIGILL
+  at the F16C convert itself.
+- **Cause:** VEX execution is broken under WHPX on this host — the
+  same XSAVE limitation as above (README).
+  `libndk_translation` therefore cannot get a working F16C path there.
+- **Fix:** Use the known-working TCG form for Bliss 16:
+  `--accel tcg --cpu max` (see [README Usage](../README.md#usage) and
+  [guests.md](guests.md#accel--cpu-constraints)). Expect slow,
+  software-emulated runs; allow many `--rounds`.
+
+## Keyguard lock after snapshot restore
+
+- **Symptom:** A snapshot-restored Bliss 16 guest stays on the lock
+  screen; `wm dismiss-keyguard` + MENU keyevent alone do not unlock it.
+- **Cause:** Observed live on restored guests; keyguard re-engages
+  during long installs too (code comments in `run_fgo_test`).
+- **Fix:** The harness appends a swipe-up —
+  `input swipe 512 720 512 250 400` at 1024×768 — to both unlock
+  sequences (after boot and again right before launch). If driving by
+  hand, send `wm dismiss-keyguard; input keyevent 82` followed by that
+  swipe.
+
+## Immersive-mode cling steals focus
+
+- **Symptom:** The `ImmersiveModeConfirmation` window ("Viewing full
+  screen") keeps focus for the whole run; taps behind it do nothing,
+  and BACK is a designed no-op on that window.
+- **Fix (already in the harness, seeded before launch):**
+  `settings put secure immersive_mode_confirmations confirmed` (the
+  literal, case-sensitive string) plus
+  `policy_control immersive.preconfirms=<game package>` when unset.
+- **Reactive fallback:** tap GOT IT at its glyph centre, ~(617,202)
+  at 1024×768 (the drive loop in `supervisor.rs` tries fractions
+  around `(0.603, 0.263)`). Taps lower on the bubble (y≈261–269) miss
+  and pass through to the game.
+
+## CRIWARE crash on a null sample rate (silent `intel-hda` default)
+
+- **Symptom:** ~7 s after launch, `Integer.parseInt(null)` leads to an
+  ART abort in FGO's CRIWARE init (surfaced in code as a pending
+  `NumberFormatException`, then a UnityMain abort signature).
+- **Cause:** With no guest sound device,
+  `AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE` is null.
+- **Fix:** Android boots attach a silent-backend `intel-hda` +
+  `hda-duplex` by default (`-audiodev none,id=snd0`; set in `main.rs`),
+  so the guest HAL enumerates an output. `--audio-device` overrides
+  the model, and `--audio-device none` removes the device again —
+  which reproduces this crash. `fgo-test` logs `dumpsys audio` sample
+  lines as evidence either way.
+
+## adb not ready during long TCG boots (normal)
+
+- **Symptom:** During a long TCG boot, adb shows no ready device even
+  though the guest display already shows a logo.
+- **Why it is normal:** A logo proves display code ran, not that adbd
+  is up. The pass signal is `getprop sys.boot_completed=1` over adb:
+  `wait_boot_completed` polls `adb connect` + that property (first
+  attempt ~15 s, then every 10 s) and tolerates empty replies until
+  then. On Android-x86, adbd-on-TCP itself is only started by the
+  serial setup commands (see [architecture.md](architecture.md#driving-the-guest)).
+- **Fix/diagnostic:** Wait for `boot_completed`, not the screendump;
+  give TCG runs a long `--timeout` (README's snapshot example uses
+  900 s cold / 300 s restore). Do not mistake an early adb-empty
+  window for a boot failure.
+
+## 32-bit VA exhaustion signature: `malloc(16777240)`
+
+- **Signature:** `malloc(16777240) failed` → `std::bad_alloc`
+  (fallback signature: a null deref in `libhoudini.so`), while loading
+  the title screen.
+- **Cause:** 32-bit virtual-address exhaustion — a `/proc` capture at
+  the crash window showed VmSize 3.65 GiB of the 4 GiB VA space
+  (README). It reproduced independent of guest RAM (6/8/10 GiB), so
+  more `-memory` is not a fix.
+- **Diagnostic:** The harness's smaps captures (below) record VmSize/
+  RSS at 45 s / drive / late points, which is how this was confirmed.
+
+## Android-x86 Houdini stall signature (zero syscalls)
+
+- **Signature:** Disclaimer → black screen at ~90 s, persisting
+  ≥12 min; taps reach the game but it never advances. UnityMain spins
+  in a tight loop in Houdini's translation cache while
+  Loading/CRI workers sit futex-parked, with **zero network syscalls
+  and zero file reads** in a 30 s all-thread strace — even though
+  DNS/connect/TLS from the guest shell works fine.
+- **Cause (README conclusion):** A local wait, most consistent with an
+  async-load completion signal lost under Houdini 9 vs the game's
+  Unity version — a translator incompatibility, not a network problem.
+- **Fix:** No fix is recorded in README. Do not chase DNS/network
+  first; classify with the diagnostics below and see the
+  [README stall section](../README.md#phase-4-results-so-far).
+
+## Diagnostic tooling pointers
+
+Recorded in README's [Diagnostics tooling](../README.md#diagnostics-tooling);
+pointers only, without re-explaining results:
+
+- **Guest strace prep:** `scripts/prepare-strace-guest.py` fetches
+  Alpine strace/eu-stack + libs into `images/strace-guest/` (its
+  docstring also gives the `tools/pcdump` build/copy commands).
+  `fgo-test` runs a 30 s network strace when those tools are present
+  and the serial shell answered (see gating below).
+- **`tools/pcdump` SEIZE sampler:** samples RIP/SP/BP + stack via
+  ptrace SEIZE/INTERRUPT/GETREGS (`pcdump <pid> [samples] [delay_ms]`),
+  because SIGQUIT dumps crash under Houdini and per-TID `eu-stack`
+  attach is EPERM in the guest shell domain (header of
+  `tools/pcdump/src/main.rs`). `fgo-test` pulls its samples to
+  `images/fgo-test/fgo-pc.txt`.
+- **smaps captures:** `fgo-test` automatically captures root `/proc`
+  snapshots — `fgo-smaps-<label>.txt` (status VmSize/VmRSS lines +
+  `smaps_rollup`) and `fgo-maps-<label>.txt` — at 45 s, each drive
+  tap, and late rounds (needs adb root or a permissive guest).
+- **Serial gating:** the strace/PC/stall-snapshot diagnostics run
+  only when the serial console shell answered (`serial_diag_sent`),
+  which README notes exists only on Android-x86 9 — Bliss has no
+  console shell, while the core install/launch/drive flow works on
+  all guests. `--rounds N` shortens the late-observation phase.

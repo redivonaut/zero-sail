@@ -1,0 +1,64 @@
+# Snapshots
+
+Zero Sail captures internal qcow2 VM snapshots (**RAM + device + disk**
+state on the guest's data disk) and can restore one instead of
+cold-booting. There are three flags, all parsed in `src/main.rs` and
+implemented in `src/supervisor.rs`:
+
+| Flag | Kind | When it acts |
+|---|---|---|
+| `--snapshot-after-boot <tag>` | Supervisor hook (no QEMU arg) | After `sys.boot_completed=1` plus a 20 s settle, `savevm <tag>` runs. In `fgo-test` the point is after boot/keyguard/`adb root`, **before** install. |
+| `--loadvm <tag>` | QEMU startup arg (`-loadvm <tag>`) | Restores the tagged snapshot instead of cold-booting. Fails fast before spawn if `qemu-img snapshot -l` does not list the tag on the data disk. |
+| `--snapshot-before-shutdown <tag>` | Supervisor hook (no QEMU arg) | `savevm <tag>` just before final shutdown — an end-of-run checkpoint (e.g. post-download state), with no settle wait. |
+
+Capture uses `savevm` sent as an HMP command over QMP
+(`human-monitor-command`), because the proper QMP snapshot-save is an
+async job needing blockdev node names that this project's `-drive`
+lines do not set (rationale in the `save_snapshot` doc comment). The
+QMP read timeout is raised to 300 s for capture, since `savevm`
+pauses the guest while it writes multi-GiB VM state.
+
+## Tag discipline: encode the tuple
+
+Restore requires the **same accel/cpu/smp/memory/machine tuple** as
+the capture run (`QemuConfig` doc comment in `supervisor.rs`; the
+`--loadvm` missing-tag error says the same). The harness checks only
+that the tag exists on the disk — matching the tuple is the operator's
+responsibility, so encode it in the tag name, as in the README
+example `bliss16-tcg-max-smp4-8192`:
+
+```bash
+cargo run -- boot-android --guest bliss16 --accel tcg --cpu max --memory 8192 --smp 4 --timeout 900 --snapshot-after-boot bliss16-tcg-max-smp4-8192
+cargo run -- boot-android --guest bliss16 --accel tcg --cpu max --memory 8192 --smp 4 --timeout 300 --loadvm bliss16-tcg-max-smp4-8192
+```
+
+## What restore does to the disk
+
+Restoring reverts RAM **and disk** to the snapshot point. Work done
+after that point — installs, downloads — is discarded and must be
+redone (README). In other words, an after-boot snapshot saves boot
+time, not game progress. The before-shutdown hook is the exception in
+intent: it checkpoints at the *end* of a run, so restoring it reverts
+the disk to that checkpoint (e.g. post-download state) instead.
+
+## Measured numbers (Bliss 16, TCG)
+
+From the README-recorded measurement on Bliss 16 under TCG:
+
+- Cold boot to `sys.boot_completed=1`: **~3 min**.
+- Restore of the boot snapshot to `boot_completed=1`: **`waited 26s`**.
+- Boot snapshot VM state on the data qcow2: **5.81 GiB**.
+
+Cold-boot milestones measured separately with an external adb watcher
+polling `getprop sys.boot_completed` every 15 s (2026‑12‑11, Bliss 16
+TCG): adbd first answered a shell command **2m10s** after QEMU start
+(`sys.boot_completed` still empty), and `boot_completed=1` was observed
+by **≤3m14s**. The logo/boot animation appears within ~1 min and does
+not indicate adbd reachability.
+
+## Status of `--snapshot-before-shutdown`
+
+`--snapshot-before-shutdown` is implemented and unit-tested, but its
+first full classification-run use is still pending. (The unit test
+`args_include_loadvm_when_configured` in `supervisor.rs` pins that the
+hook emits no QEMU argument, unlike `--loadvm`.)

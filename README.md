@@ -258,6 +258,14 @@ cargo run -- boot-android --guest bliss16 --accel tcg --cpu max --memory 8192 --
 cargo test                    # unit tests (accel selection, QEMU args)
 ```
 
+## Documentation
+
+- [Architecture](docs/architecture.md) — how the CLI, supervisor, QEMU/QMP/serial/adb driving, the `DATA=` disk/formatter, and run outputs fit together.
+- [Guests](docs/guests.md) — built-in guest profiles, kernel append lines, ARM bridges, accel/CPU constraints, and prep scripts.
+- [Snapshots](docs/snapshots.md) — `--snapshot-after-boot` / `--loadvm` / `--snapshot-before-shutdown`: mechanics, tag rules, and restore trade-offs.
+- [Troubleshooting](docs/troubleshooting.md) — recorded failure signatures as symptom → cause → fix/diagnostic.
+- [Development](docs/development.md) — build/test/run commands, repo layout, environment variables, `images/` policy, and code-style notes.
+
 ## Rank scale (what "done" means for research)
 
 Formerly called tiers; the letters are retained.
