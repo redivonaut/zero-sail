@@ -60,6 +60,12 @@ pub struct QemuConfig {
     /// NOTE: restoring reverts the disk too — work done after the
     /// snapshot point (installs, downloads) is discarded on restore.
     pub snapshot_after_boot: Option<String>,
+    /// If set, capture an internal VM snapshot under this tag just before
+    /// shutdown (end-of-run checkpoint; see
+    /// AndroidSession::maybe_save_snapshot_before_shutdown). No settle
+    /// wait. NOTE: restoring this tag reverts the disk to the checkpoint
+    /// (e.g. post-download state); accel/cpu/smp/memory must match capture.
+    pub snapshot_before_shutdown: Option<String>,
 }
 
 impl Default for QemuConfig {
@@ -85,6 +91,7 @@ impl Default for QemuConfig {
             audio_device: None,
             loadvm: None,
             snapshot_after_boot: None,
+            snapshot_before_shutdown: None,
         }
     }
 }
@@ -1603,6 +1610,19 @@ impl AndroidSession {
         self.steps.push(format!("snapshot-after-boot '{tag}': {msg}"));
     }
 
+    /// If --snapshot-before-shutdown was configured, capture the snapshot
+    /// directly (no settle wait; this is an end-of-run checkpoint, e.g.
+    /// post-download state). Restoring this tag reverts the disk to the
+    /// checkpoint; accel/cpu/smp/memory must match the capture run.
+    /// No-op otherwise.
+    pub fn maybe_save_snapshot_before_shutdown(&mut self) {
+        let Some(tag) = self.cfg.snapshot_before_shutdown.clone() else {
+            return;
+        };
+        let msg = self.save_snapshot(&tag);
+        self.steps.push(format!("snapshot-before-shutdown '{tag}': {msg}"));
+    }
+
     /// Graceful-ish shutdown: ACPI powerdown, then QMP quit, then kill.
     pub fn shutdown(&mut self) -> Option<std::process::ExitStatus> {
         let mut exited = wait_for_exit(&mut self.child, Duration::from_secs(1));
@@ -1678,6 +1698,9 @@ pub fn run_android_boot(
         .adb_raw(&["devices"], Duration::from_secs(5))
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
+    if session.boot_completed {
+        session.maybe_save_snapshot_before_shutdown();
+    }
     let exited = session.shutdown();
     let log = session.serial_log_text();
 
@@ -1857,10 +1880,12 @@ pub fn run_fgo_test(
         );
     }
     // Dismiss the keyguard (Bliss/Android 12 boots to a lock screen; Android-x86
-    // 9 does not). Best-effort via adb: wm dismiss-keyguard + MENU unlock key.
+    // 9 does not). Best-effort via adb: wm dismiss-keyguard + MENU unlock key
+    // + swipe up (needed on Bliss 16 restored from snapshot, where the
+    // dismiss/keyevent alone did not unlock; 1024x768 display).
     // Repeated right before launch below (the lock re-engages on timeout).
     let _ = s.adb_shell(
-        "wm dismiss-keyguard; input keyevent 82; svc power stayon true",
+        "wm dismiss-keyguard; input keyevent 82; svc power stayon true; input swipe 512 720 512 250 400",
         Duration::from_secs(15),
     );
     s.wait_seconds(Duration::from_secs(3));
@@ -2060,7 +2085,7 @@ pub fn run_fgo_test(
     }
     // Unlock again right before launch (keyguard re-locks during install).
     let _ = s.adb_shell(
-        "wm dismiss-keyguard; input keyevent 82",
+        "wm dismiss-keyguard; input keyevent 82; input swipe 512 720 512 250 400",
         Duration::from_secs(15),
     );
     s.wait_seconds(Duration::from_secs(2));
@@ -2528,6 +2553,7 @@ pub fn run_fgo_test(
                 || (lc.contains("signal 11 (SIGSEGV)") && lc.contains("UnityMain"))
         })
         .unwrap_or(false);
+    s.maybe_save_snapshot_before_shutdown();
     let exited = s.shutdown();
     let _log = s.serial_log_text();
     match exited {
@@ -2704,12 +2730,22 @@ mod tests {
             loadvm: Some("bliss16-tcg-max-smp4-8192".to_string()),
             // snapshot_after_boot is a supervisor-side hook, not a QEMU arg.
             snapshot_after_boot: Some("bliss16-tcg-max-smp4-8192".to_string()),
+            // snapshot_before_shutdown likewise must not emit any QEMU arg.
+            snapshot_before_shutdown: Some("bliss16-before-shutdown".to_string()),
             ..QemuConfig::default()
         };
         let joined = cfg.build_args().join(" ");
         assert!(
             joined.contains("-loadvm bliss16-tcg-max-smp4-8192"),
             "args: {joined}"
+        );
+        assert!(
+            !joined.contains("bliss16-before-shutdown"),
+            "snapshot_before_shutdown must not emit a QEMU arg: {joined}"
+        );
+        assert!(
+            !joined.contains("snapshot-before-shutdown"),
+            "snapshot_before_shutdown must not emit a QEMU arg: {joined}"
         );
     }
 

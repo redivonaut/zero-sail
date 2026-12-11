@@ -147,6 +147,9 @@ snapshotted (`--snapshot-after-boot <tag>`, internal qcow2 `savevm`,
 `waited 26s` to `boot_completed=1` vs ~3 min cold. Restore reverts the
 disk to the snapshot point, so post-snapshot installs/downloads are
 redone — the snapshot saves boot time, not game progress.
+`--snapshot-before-shutdown <tag>` checkpoints at the end of a run
+(e.g. post-download) for the same kind of restore. Keyguard unlock now
+also sends a swipe-up, which snapshot-restored Bliss 16 guests need.
 
 ### Attempted and discarded
 

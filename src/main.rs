@@ -27,7 +27,7 @@ USAGE:
                              [--screendump P] [--serial-port N] [--append S] [--adb-port N]
                              [--net-device D] [--accel A] [--memory MB]
                              [--smp N] [--cpu C] [--machine M] [--window]
-                             [--loadvm TAG] [--snapshot-after-boot TAG]
+                             [--loadvm TAG] [--snapshot-after-boot TAG] [--snapshot-before-shutdown TAG]
                              Boot Android-x86 9 live image headlessly;
                              PASS iff adb reports sys.boot_completed=1
                              (QMP screendump captured either way).
@@ -41,7 +41,7 @@ USAGE:
                              [--serial-log P] [--serial-port N] [--append S]
                              [--adb-port N] [--net-device D] [--accel A]
                              [--memory MB] [--smp N] [--cpu C] [--machine M] [--window]
-                             [--loadvm TAG] [--snapshot-after-boot TAG]
+                             [--loadvm TAG] [--snapshot-after-boot TAG] [--snapshot-before-shutdown TAG]
                              Phase 4 discrimination test: install the APK
                              splits in DIR (extracted from the user's .xapk)
                              with adb install-multiple, launch FGO, capture
@@ -57,6 +57,11 @@ USAGE:
                              Both require the same accel/cpu/smp/memory as
                              the capture run; restore reverts the disk to the
                              snapshot point (installs/downloads are redone).
+                             `--snapshot-before-shutdown TAG` captures an
+                             internal VM snapshot just before shutdown
+                             (end-of-run checkpoint, e.g. post-download);
+                             restoring it reverts the disk to that checkpoint
+                             and requires the same accel/cpu/smp/memory.
   zero-sail help               This text
 
 With no subcommand, `probe` runs.
@@ -119,6 +124,12 @@ fn parse_config_args(args: &[String], mut cfg: QemuConfig) -> QemuConfig {
             "--snapshot-after-boot" => {
                 if let Some(v) = next {
                     cfg.snapshot_after_boot = Some(v.clone());
+                }
+                i += 1;
+            }
+            "--snapshot-before-shutdown" => {
+                if let Some(v) = next {
+                    cfg.snapshot_before_shutdown = Some(v.clone());
                 }
                 i += 1;
             }
