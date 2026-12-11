@@ -31,6 +31,16 @@ ISO_URL = (
 ISO_NAME = "android-x86_64-9.0-r2.iso"
 ISO_SIZE = 965_738_496  # bytes, per SourceForge Content-Length
 
+# Intel Houdini 9 translator squashfs for ARM32 apps on x86 (`libnb`'s payload).
+# The 9.0-r2 ISO does NOT bundle it: /system/lib/libhoudini.so is a 0-byte
+# placeholder and the guest `enable_nativebridge` service loops trying to
+# mount houdini9_y.sfs from /data/media/0/arm/. The official endpoint still
+# serves it (302 -> mirror, 42,778,624 bytes, verified 2026-12-11); the Rust
+# harness pushes this file into the guest before launching ARM apps.
+HOUDINI_URL = "http://dl.android-x86.org/houdini.php?v=9_y"
+HOUDINI_NAME = "houdini9_y.sfs"
+HOUDINI_SIZE = 42_778_624
+
 
 def download(url: str, dest: Path) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -103,6 +113,19 @@ def main() -> int:
             print(f"ERROR: extraction did not produce {p}")
             return 1
         print(f"  {p} ({p.stat().st_size} bytes, sha256:{sha256_short(p)})")
+
+    houdini = images / HOUDINI_NAME
+    if houdini.exists() and houdini.stat().st_size == HOUDINI_SIZE:
+        print(f"Houdini cached: {houdini} ({HOUDINI_SIZE} bytes)")
+    else:
+        if houdini.exists():
+            print(f"Houdini size mismatch ({houdini.stat().st_size} != {HOUDINI_SIZE}); re-downloading")
+            houdini.unlink()
+        download(HOUDINI_URL, houdini)
+    if houdini.stat().st_size != HOUDINI_SIZE:
+        print(f"WARNING: Houdini size {houdini.stat().st_size} != expected {HOUDINI_SIZE} (continuing; guest will tell us)")
+    else:
+        print(f"Houdini ok: {houdini} sha256:{sha256_short(houdini)}...")
 
     print("\nReady. Boot it with:  cargo run -- boot-android")
     return 0

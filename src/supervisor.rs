@@ -44,6 +44,13 @@ pub struct QemuConfig {
     pub adb_hostfwd_port: Option<u16>,
     /// NIC device model for the user netdev (default virtio-net-pci).
     pub net_device: Option<String>,
+    /// Sound device model: "intel-hda" (controller + hda-duplex codec),
+    /// "ac97", or any other QEMU audio device name. None = no sound device.
+    /// Android guests with no audio output leave
+    /// AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE null, which crashes apps
+    /// that parse it (observed: FGO/CRIWARE); a silent-backend device
+    /// gives the guest HAL an output to enumerate.
+    pub audio_device: Option<String>,
 }
 
 impl Default for QemuConfig {
@@ -66,6 +73,7 @@ impl Default for QemuConfig {
             disk: None,
             adb_hostfwd_port: None,
             net_device: None,
+            audio_device: None,
         }
     }
 }
@@ -138,10 +146,32 @@ impl QemuConfig {
         }
         if let Some(port) = self.adb_hostfwd_port {
             args.push("-netdev".to_string());
-            args.push(format!("user,id=n0,hostfwd=tcp::{port}-:5555"));
+            args.push(format!("user,id=n0,hostfwd=tcp::{port}-10.0.2.15:5555"));
             args.push("-device".to_string());
             let dev = self.net_device.as_deref().unwrap_or("virtio-net-pci");
             args.push(format!("{dev},netdev=n0"));
+        }
+        if let Some(dev) = &self.audio_device {
+            // Silent backend (no host audio hardware needed, deterministic
+            // in headless runs) — the guest still enumerates the device.
+            args.push("-audiodev".to_string());
+            args.push("none,id=snd0".to_string());
+            match dev.as_str() {
+                "ac97" | "AC97" => {
+                    args.push("-device".to_string());
+                    args.push("AC97,audiodev=snd0".to_string());
+                }
+                "intel-hda" | "hda" => {
+                    args.push("-device".to_string());
+                    args.push("intel-hda,id=hda0".to_string());
+                    args.push("-device".to_string());
+                    args.push("hda-duplex,bus=hda0.0,audiodev=snd0".to_string());
+                }
+                other => {
+                    args.push("-device".to_string());
+                    args.push(format!("{other},audiodev=snd0"));
+                }
+            }
         }
         args
     }
@@ -791,31 +821,83 @@ const SERIAL_DIAG_COMMANDS: &[&str] = &[
     "getprop ro.dalvik.vm.isa.arm",
     "getprop ro.dalvik.vm.isa.arm64",
     "date",
+    // ART nativebridge bind-mounts /system/lib/arm/cpuinfo as /proc/cpuinfo
+    // for ARM apps; the file is missing in the 9.0-r2 image, which makes
+    // libnb log "Native bridge is disabled" and ARM .so loads fail with
+    // e_machine errors. /system/lib/arm holds only cpuinfo, so a tmpfs over
+    // it + a plausible ARMv7 cpuinfo is a safe runtime fix (resend-safe:
+    // remounting hides the previous file, printf recreates it).
+    "ls -l /system/lib/arm/ /system/lib64/x86_64/cpuinfo",
+    // Only cover /system/lib/arm with tmpfs if the nativebridge service hasn't
+    // mounted Houdini there (mounting over it would hide libhoudini.so).
+    "ls /system/lib/arm/libhoudini.so >/dev/null 2>&1 || mount -t tmpfs tmpfs /system/lib/arm",
+    "test -f /system/lib/arm/cpuinfo || printf 'Processor\\t: ARMv7 Processor rev 4 (v7l)\\nprocessor\\t: 0\\nmodel name\\t: ARMv7 Processor rev 4 (v7l)\\nBogoMIPS\\t: 38.40\\nFeatures\\t: half thumb fastmult vfp edsp neon vfpv3 tls vfpv4 idiva idivt vfma lpae evtstrm crc32\\nCPU implementer\\t: 0x41\\nCPU architecture: 7\\nCPU variant\\t: 0x0\\nCPU part\\t: 0xc07\\nCPU revision\\t: 4\\nHardware\\t: Generic\\n' > /system/lib/arm/cpuinfo",
+    "ls -l /system/lib/arm/",
+    // Ethernet presence test + rename fix: AOSP EthernetTracker only tracks
+    // eth\\d names, which is why the NIC (renamed wifi_eth by Android-x86
+    // init) is never DHCP'd or framework-registered. Renaming it to eth0
+    // (ifindex unchanged, so netd table 1004 follows) may make
+    // EthernetService DHCP it and register a validated default network —
+    // which app-UID traffic and Unity's internetReachability check need.
+    // If the service is absent this is a harmless rename; our static/route
+    // setup below then targets eth0 either way.
+    "service list | grep -i ethernet",
+    "pm list features | grep -i ethernet",
+    "dumpsys ethernet",
+    "ip link set wifi_eth down",
+    "ip link set wifi_eth name eth0",
+    "ip link set eth0 up",
+    "sleep 5",
     "ip addr show",
-    // Android-x86 presents the wired NIC as wifi_eth; netd flushes routes we
-    // add manually (observed: ping works once, then "Network is
-    // unreachable"). Countermeasure: WiFi stack OFF, static user-net address
-    // (10.0.2.0/24 is fixed in QEMU slirp), and a background loop re-adding
-    // the default route every 2s so hostfwd->guest replies usually have a
-    // route. `ip rule`/table dumps are diagnostic evidence for the flush.
+    "dumpsys ethernet",
+    // Houdini/nativebridge state: libnb is only a shim — the boot-time
+    // nativebridge service loads Intel Houdini, historically gated on
+    // net.dns1 appearing (framework network/DNS), which the eth0 rename
+    // above now provides. Evidence for why libnb may still be disabled.
+    "getprop persist.sys.nativebridge",
+    // libnb's initialize() gates on this property; unset in this image, so
+    // every app process logs "Native bridge is disabled". Setting it also
+    // triggers init's nativebridge service, which loads Houdini (mounted
+    // sfs or download; historically gated on net.dns1 existing).
+    "setprop persist.sys.nativebridge 1",
+    "getprop init.svc.nativebridge",
+    "getprop net.dns1",
+    "ls -l /system/lib/libhoudini.so",
+    "ls /system/etc/ | grep -i houdini",
+    "mount | grep -iE 'houdini|sfs'",
+    "cat /proc/sys/fs/binfmt_misc/arm_dyn",
+    "ls -l /system/etc/houdini* /system/bin/enable_nativebridge",
+    "wc -l /system/bin/enable_nativebridge; tail -n +75 /system/bin/enable_nativebridge",
+    "ls -la /data/media/0/arm/ /data/arm/ 2>&1 | head -20",
+    // Unity 6 nativeRender crashed parsing a null string (NumberFormatException
+    // pending -> ART abort). Suspects: audio output sample-rate property or
+    // display refresh-rate strings that this guest may not populate.
+    "getprop | grep -iE 'audio|sample|refresh|vsync'",
+    "dumpsys audio | grep -iE 'sample|rate' | head -10",
+    "settings get system screen_refresh_rate; settings get global stay_on_while_plugged_in",
     "svc wifi disable",
     "sleep 2",
     "ip addr show",
     "ip rule show",
     "ip route show table all | head -60",
-    "ip addr show wifi_eth | grep -q 'inet ' || ip addr add 10.0.2.15/24 dev wifi_eth",
-    // Policy routing: fwmark-0 sockets look up legacy_system/legacy_network,
-    // never main — routes must go into netd's own tables (1004 already holds
-    // this interface's IPv6 routes). Errors are visible evidence if a table
-    // name doesn't resolve.
-    "for t in legacy_system legacy_network local_network 1004 main; do ip route add 10.0.2.0/24 dev wifi_eth table $t; ip route add default via 10.0.2.2 dev wifi_eth table $t; done",
+    // Static fallback (QEMU user-net subnet is fixed 10.0.2.0/24) in case the
+    // framework stack still doesn't address the interface. `||` keeps
+    // resends sane. Policy routing: fwmark-0 sockets look up
+    // legacy_system/legacy_network, never main — routes must go into netd's
+    // own tables (1004 already holds this interface's IPv6 routes).
+    "ip addr show eth0 | grep -q 'inet ' || ip addr add 10.0.2.15/24 dev eth0",
+    "for t in legacy_system legacy_network local_network 1004 main; do ip route add 10.0.2.0/24 dev eth0 table $t; ip route add default via 10.0.2.2 dev eth0 table $t; done",
     "ip route show table legacy_network",
     "ip route show table 1004",
-    "setsid sh -c 'while true; do for t in legacy_system legacy_network local_network 1004 main; do ip route add 10.0.2.0/24 dev wifi_eth table $t 2>/dev/null; ip route add default via 10.0.2.2 dev wifi_eth table $t 2>/dev/null; done; sleep 3; done' </dev/null >/dev/null 2>&1 &",
+    "setsid sh -c 'while true; do for t in legacy_system legacy_network local_network 1004 main; do ip route add 10.0.2.0/24 dev eth0 table $t 2>/dev/null; ip route add default via 10.0.2.2 dev eth0 table $t 2>/dev/null; done; sleep 3; done' </dev/null >/dev/null 2>&1 &",
     "sleep 3",
     "ip route show table legacy_network",
+    // DNS for fwmark-0 (netId 0 resolver bucket) + gateway ping primes
+    // slirp's ARP cache for the statically-addressed guest.
+    "ndc resolver setnetdns 0 '' 10.0.2.3",
     "ping -c 3 -W 2 10.0.2.2",
     "ping -c 2 -W 2 8.8.8.8",
+    "ping -c 2 -W 3 example.com",
     "netstat -an | grep 5555",
     "setprop persist.adb.tcp.port 5555",
     "setprop service.adb.tcp.port 5555",
@@ -825,6 +907,7 @@ const SERIAL_DIAG_COMMANDS: &[&str] = &[
     "netstat -an | grep 5555",
     "echo ZERO-SAIL-ADB-TRIGGERED",
 ];
+
 
 /// Drain the serial socket; if the guest console shell prompt has appeared
 /// and `allow_send` is set (first time, or a periodic resend — the WiFi
@@ -1079,6 +1162,82 @@ impl AndroidSession {
         self.adb_device(&["shell", command], timeout)
     }
 
+    /// Push the host-downloaded Houdini 9 squashfs into the guest and
+    /// (re)trigger the nativebridge service. The 9.0-r2 ISO ships only a
+    /// 0-byte `/system/lib/libhoudini.so` placeholder; `enable_nativebridge`
+    /// loops mounting `houdini9_y.sfs` from `/data/media/0/arm/`, so dropping
+    /// the real file there lets its next loop iteration (~30 s cadence)
+    /// mount it into `/system/lib/arm` and bind-mount it over the
+    /// placeholder. No-op (with a step note) if the local file is absent —
+    /// fetch it with `python scripts/prepare-android.py`.
+    pub fn push_houdini_if_present(&mut self) {
+        let local = PathBuf::from("images/houdini9_y.sfs");
+        if !local.exists() {
+            self.steps.push(format!(
+                "houdini sfs not found at {} (run: python scripts/prepare-android.py); skipping push",
+                local.display()
+            ));
+            return;
+        }
+        let ready = self
+            .adb_shell(
+                "test -s /system/lib/libhoudini.so && echo READY",
+                Duration::from_secs(10),
+            )
+            .map(|o| o.contains("READY"))
+            .unwrap_or(false);
+        if ready {
+            self.steps
+                .push("houdini already loaded in guest (/system/lib/libhoudini.so non-empty)".to_string());
+            return;
+        }
+        // adbd's shell user cannot write /data/media/0/arm (0700 media_rw,
+        // verified: "Permission denied"), and a failed push can wedge the
+        // adb sync session (a later install-multiple then failed to write).
+        // So: push to shell-writable /data/local/tmp, then move it into
+        // place with the root serial shell. Reconnect first for a clean
+        // transport.
+        let addr = self.adb_addr.clone();
+        let _ = self.adb_raw(&["connect", &addr], Duration::from_secs(10));
+        let local_str = local.display().to_string();
+        let out = self.adb_device(
+            &["push", &local_str, "/data/local/tmp/houdini9_y.sfs"],
+            Duration::from_secs(300),
+        );
+        let summary = out
+            .as_deref()
+            .map(|o| o.trim().replace('\n', " "))
+            .unwrap_or_else(|| "<no output>".to_string());
+        self.steps
+            .push(format!("adb push houdini9_y.sfs -> /data/local/tmp: {summary}"));
+        if !summary.contains("pushed") && !summary.contains("bytes") {
+            self.steps.push(
+                "houdini push to /data/local/tmp did not confirm; skipping placement".to_string(),
+            );
+            return;
+        }
+        // Root serial shell: place the file where enable_nativebridge's
+        // mount loop looks for it, then copy as root (dir is 0700 media_rw).
+        self.serial_send_line(
+            "mkdir -p /data/media/0/arm; cp /data/local/tmp/houdini9_y.sfs /data/media/0/arm/houdini9_y.sfs; ls -l /data/media/0/arm/; setprop persist.sys.nativebridge 1",
+        );
+        self.wait_seconds(Duration::from_secs(5));
+        if let Some(ls) = self.adb_shell("ls -l /data/local/tmp/houdini9_y.sfs", Duration::from_secs(15)) {
+            self.steps
+                .push(format!("guest staged houdini: {}", ls.trim().replace('\n', " ")));
+        }
+    }
+
+    /// Type one line into the guest root serial shell (best-effort; no-op
+    /// without a serial link). Used for root-only file placement that the
+    /// adb shell user cannot do.
+    pub fn serial_send_line(&mut self, line: &str) {
+        if let Some(link) = self.serial_link.as_mut() {
+            link.drain();
+            link.send_line(line);
+        }
+    }
+
     /// QMP screendump (PNG preferred, PPM fallback). Returns a human-readable
     /// result line for the report.
     pub fn screendump(&mut self, path: &Path) -> String {
@@ -1256,6 +1415,8 @@ fn logcat_highlights(log: &str) -> Vec<String> {
         "lowmemorykiller",
         "ANR",
         "Choreographer",
+        "NumberFormatException",
+        "pending exception",
         "artd",
         "installd",
         "PackageManager",
@@ -1315,6 +1476,24 @@ pub fn run_fgo_test(
         );
     }
 
+    // --- Houdini translator (must be in place before ARM .so loads) -------
+    // Push while the install below runs; the guest nativebridge service
+    // picks the file up on its mount loop within ~30 s.
+    s.push_houdini_if_present();
+
+    // Guest audio state (post-boot, via adb): evidence for whether
+    // AudioManager's PROPERTY_OUTPUT_SAMPLE_RATE is populated — null there
+    // crashed FGO's CRIWARE audio init in the previous run.
+    if let Some(out) = s.adb_shell(
+        "dumpsys audio | grep -iE 'sample|rate' | head -15; getprop | grep -iE '^\\[ro\\.config\\.media|audio' | head -10",
+        Duration::from_secs(20),
+    ) {
+        let flat = out.trim().replace('\n', " ");
+        if !flat.is_empty() {
+            s.steps.push(format!("guest audio: {flat}"));
+        }
+    }
+
     // --- Install -----------------------------------------------------------
     let apk_names: Vec<String> = apk_paths
         .iter()
@@ -1330,9 +1509,21 @@ pub fn run_fgo_test(
         .collect();
     let mut install_args: Vec<&str> = vec!["install-multiple", "-r"];
     install_args.extend(path_strs.iter().map(|s| s.as_str()));
-    let install_out = s
+    // Reconnect + one retry: a prior adb push failure can wedge the sync
+    // session ("failed to write" on the host side).
+    let addr = s.adb_addr.clone();
+    let _ = s.adb_raw(&["connect", &addr], Duration::from_secs(10));
+    let mut install_out = s
         .adb_device(&install_args, Duration::from_secs(600))
         .unwrap_or_else(|| "<adb install-multiple produced no output>".to_string());
+    if !install_out.contains("Success") {
+        s.steps
+            .push("install-multiple did not report Success; reconnecting and retrying once".to_string());
+        let _ = s.adb_raw(&["connect", &addr], Duration::from_secs(10));
+        install_out = s
+            .adb_device(&install_args, Duration::from_secs(600))
+            .unwrap_or_else(|| "<adb install-multiple produced no output>".to_string());
+    }
     let install_text = install_out.trim().to_string();
     s.steps
         .push(format!("adb install-multiple [{}]: {}", apk_names.join(", "), install_text));
@@ -1357,7 +1548,7 @@ pub fn run_fgo_test(
     // Capture logcat (full dump to file + filtered highlights) at any exit.
     // Returns the raw dump so callers can classify init failures from it.
     let capture_logcat = |s: &mut AndroidSession| -> Option<String> {
-        let lc = s.adb_device(&["logcat", "-d", "-t", "800"], Duration::from_secs(60))?;
+        let lc = s.adb_device(&["logcat", "-d"], Duration::from_secs(90))?;
         let path = screendump_dir.join("fgo-logcat.txt");
         let _ = std::fs::write(&path, &lc);
         let hits = logcat_highlights(&lc);
@@ -1389,7 +1580,34 @@ pub fn run_fgo_test(
         .into());
     }
 
+    // --- Wait for the native bridge translator (Houdini) -------------------
+    // libnb stays disabled until the boot-time nativebridge service has
+    // loaded Houdini, which historically waits for net.dns1 (framework DNS)
+    // — that only appears after the eth0 rename + DHCP on a serial-diag
+    // resend. Poll for libhoudini.so, pumping serial meanwhile; launch
+    // anyway after the budget so we always get a classification.
+    let mut houdini_ready = false;
+    for _ in 0..24 {
+        if let Some(out) = s.adb_shell(
+            "test -s /system/lib/libhoudini.so && echo READY; getprop init.svc.nativebridge; getprop net.dns1",
+            Duration::from_secs(10),
+        ) {
+            let flat = out.trim().replace('\n', " ");
+            s.steps.push(format!("nativebridge check: {flat}"));
+            if flat.contains("READY") {
+                houdini_ready = true;
+                break;
+            }
+        }
+        s.wait_seconds(Duration::from_secs(10));
+    }
+    s.steps
+        .push(format!("houdini ready before launch: {houdini_ready}"));
+
     // --- Launch ------------------------------------------------------------
+    // Clear logcat so the post-launch dump contains the game's whole
+    // lifetime (the ring buffer otherwise evicts the launch lines).
+    let _ = s.adb_shell("logcat -c", Duration::from_secs(15));
     let launch_out = s
         .adb_shell(
             "monkey -p com.aniplex.fategrandorder -c android.intent.category.LAUNCHER 1",
@@ -1399,7 +1617,15 @@ pub fn run_fgo_test(
         .unwrap_or_default();
     s.steps.push(format!("launch (monkey): {launch_out}"));
 
-    s.wait_seconds(Duration::from_secs(20));
+    // Early dumps: under Houdini the game may render briefly then crash, so
+    // capture inside the first seconds, not just at 20 s.
+    s.wait_seconds(Duration::from_secs(6));
+    let sd0 = s.screendump(&screendump_dir.join("fgo-launch-6s.png"));
+    s.steps.push(format!("screendump@6s: {sd0}"));
+    s.wait_seconds(Duration::from_secs(6));
+    let sd0b = s.screendump(&screendump_dir.join("fgo-launch-12s.png"));
+    s.steps.push(format!("screendump@12s: {sd0b}"));
+    s.wait_seconds(Duration::from_secs(8));
     let sd1 = s.screendump(&screendump_dir.join("fgo-launch-20s.png"));
     s.steps.push(format!("screendump@20s: {sd1}"));
     let focus = s
@@ -1416,9 +1642,35 @@ pub fn run_fgo_test(
     s.steps.push(format!("screendump@45s: {sd2}"));
 
     let logcat_text = capture_logcat(&mut s);
+    // Pull the native tombstone if the game crashed (full register/backtrace
+    // evidence beyond logcat's abbreviated CRASH lines).
+    let tombstone_dest = screendump_dir.join("tombstone_00.txt");
+    if let Some(out) = s.adb_device(
+        &[
+            "pull",
+            "/storage/emulated/0/Android/data/com.aniplex.fategrandorder/files/tombstone_00",
+            &tombstone_dest.display().to_string(),
+        ],
+        Duration::from_secs(30),
+    ) {
+        s.steps.push(format!(
+            "tombstone pull: {}",
+            out.trim().replace('\n', " ")
+        ));
+    }
     let init_failed = logcat_text
         .as_deref()
-        .map(|lc| lc.contains("UnsatisfiedLinkError") || lc.contains("Failed to load"))
+        .map(|lc| lc.contains("unexpected e_machine") || lc.contains("Failed to load 'libmain.so'"))
+        .unwrap_or(false);
+    // Render-crash signature: process ran under Houdini, then UnityMain
+    // aborted in nativeRender after a JNI call left a pending exception
+    // (observed: NumberFormatException s == null from Integer.parseInt).
+    let render_crashed = logcat_text
+        .as_deref()
+        .map(|lc| {
+            lc.contains("No pending exception expected")
+                || (lc.contains("signal 6 (SIGABRT)") && lc.contains("UnityMain"))
+        })
         .unwrap_or(false);
     let exited = s.shutdown();
     let _log = s.serial_log_text();
@@ -1428,7 +1680,16 @@ pub fn run_fgo_test(
     }
 
     let launched = focus.contains("aniplex");
-    if launched && !init_failed {
+    if render_crashed {
+        Err(format!(
+            "{}\nfgo-test BLOCKED AT RENDER: FGO launched and ran under Houdini, then crashed in \
+             Unity nativeRender — a JNI call left a pending exception (NumberFormatException: \
+             s == null from Integer.parseInt) and ART aborted on the next JNI call \
+             (see logcat highlights + tombstone_00.txt)",
+            s.steps.join("\n")
+        )
+        .into())
+    } else if launched && !init_failed {
         s.steps.push(
             "fgo-test OK: FGO installed and launched (foreground activity is FGO, no native-load failure in logcat); Tier A reached"
                 .to_string(),
@@ -1550,9 +1811,13 @@ mod tests {
             disk: Some(PathBuf::from("images/android-data.qcow2")),
             adb_hostfwd_port: Some(5555),
             net_device: Some("virtio-net-pci".to_string()),
+            audio_device: Some("intel-hda".to_string()),
             ..QemuConfig::default()
         };
         let joined = cfg.build_args().join(" ");
+        assert!(joined.contains("-audiodev none,id=snd0"), "args: {joined}");
+        assert!(joined.contains("-device intel-hda,id=hda0"), "args: {joined}");
+        assert!(joined.contains("-device hda-duplex,bus=hda0.0,audiodev=snd0"), "args: {joined}");
         assert!(joined.contains("-M q35"), "args: {joined}");
         assert!(joined.contains("-cpu max"), "args: {joined}");
         assert!(
@@ -1564,7 +1829,7 @@ mod tests {
             "args: {joined}"
         );
         assert!(
-            joined.contains("hostfwd=tcp::5555-:5555"),
+            joined.contains("hostfwd=tcp::5555-10.0.2.15:5555"),
             "args: {joined}"
         );
         assert!(joined.contains("virtio-net-pci,netdev=n0"), "args: {joined}");

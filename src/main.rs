@@ -85,6 +85,12 @@ fn parse_config_args(args: &[String], mut cfg: QemuConfig) -> QemuConfig {
                 }
                 i += 1;
             }
+            "--audio-device" => {
+                if let Some(v) = next {
+                    cfg.audio_device = if v == "none" { None } else { Some(v.clone()) };
+                }
+                i += 1;
+            }
             _ => {}
         }
         i += 1;
@@ -252,6 +258,10 @@ fn main() -> ExitCode {
                 disk: Some(PathBuf::from("images/android-data.qcow2")),
                 adb_hostfwd_port: Some(5555),
                 net_device: Some("virtio-net-pci".to_string()),
+                // Guest audio output: without a sound device the Android
+                // audio HAL has no output and AudioManager's
+                // PROPERTY_OUTPUT_SAMPLE_RATE is null (crashes FGO/CRIWARE).
+                audio_device: Some("intel-hda".to_string()),
                 ..QemuConfig::default()
             };
             cfg = parse_config_args(&args, cfg);
@@ -365,6 +375,10 @@ fn main() -> ExitCode {
                 disk: Some(PathBuf::from("images/android-data.qcow2")),
                 adb_hostfwd_port: Some(5555),
                 net_device: Some("virtio-net-pci".to_string()),
+                // Guest audio output: without a sound device the Android
+                // audio HAL has no output and AudioManager's
+                // PROPERTY_OUTPUT_SAMPLE_RATE is null (crashes FGO/CRIWARE).
+                audio_device: Some("intel-hda".to_string()),
                 ..QemuConfig::default()
             };
             cfg = parse_config_args(&args, cfg);
