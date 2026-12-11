@@ -208,8 +208,8 @@ tuple during this same run (after boot/keyguard, before install —
 see [snapshots.md](snapshots.md)); restoring it later reverts the disk
 to that point, so installs/downloads are redone. To also checkpoint
 the end-of-run state, add `--snapshot-before-shutdown <new-tag>-end`
-to the same command; note that hook's first full classification-run
-use is still pending per [snapshots.md](snapshots.md).
+to the same command; that hook's first full classification-run
+use completed on 2026-12-11 (see [snapshots.md](snapshots.md)).
 
 ### Winner tags for the new tuple
 
@@ -243,7 +243,7 @@ print all of these intervals itself.
 | Download rate | Two timestamped observations of the data-update % (screendumps): `(end% − start%) / minutes between them`. | Resumed segment 77.4% → 100% in ~13 min (~1.8%/min). Note this is a resumed segment, not a cold 0–100% run — compare like with like where possible. |
 | LOADING minutes | Host time at download-done → host time at the title point. | ~15 min (18:35 → 18:50). |
 | Title RSS | VmRSS line in the `fgo-smaps-late*` capture taken at the title point (or the matching `fgo-smaps-drive*` if the title arrives during the drive phase); name the file used. See [diagnostics.md](diagnostics.md#automatic-captures-in-fgo-test). | 2.65 GiB |
-| Furthest point | Rank reached per the [README rank scale](../README.md#rank-scale-what-done-means-for-research), from the `fgo-test` summary, screendumps and logcat. | The baseline classification run's furthest point, as recorded at that time. |
+| Furthest point | Rank reached per the [README rank scale](../README.md#rank-scale-what-done-means-for-research), from the `fgo-test` summary, screendumps and logcat. | Rank D achieved (login through BattleScene setup, 2026-12-11). |
 | Boot cross-check | Watcher/supervisor boot times from Phase 1. | adbd 130 s; boot_completed ≤194 s. |
 
 **Adoption rule:** adopt the winner's tuple only if the full run

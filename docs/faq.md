@@ -23,15 +23,22 @@ controls and observes the whole guest.
 
 ## Can I play my save? Will login work?
 
-Not reached, and not promised. **Rank D (login) has not been
-reached on any guest**, and login behaviour has not been assessed
-yet — classification is still in progress (see
+Partly reached on a fresh install — but your save is not promised.
+**Rank D (login) was reached on Bliss 16 under TCG (2026-12-11):**
+the guest log shows `TopLoginRequest:requestCompleted` +
+`NetworkManager:EndTopLogin` (guest 18:39:44) and the tutorial flow
+through to `BattleScene` setup, with Rank B (title rendered, touch
+verified) reached earlier in the same run (see
 [README rank scale](../README.md#rank-scale-what-done-means-for-research)
-and [Phase 4 results](../README.md#phase-4-results-so-far)). What is
-recorded: Play Integrity token requests already fail in-guest; per
-the rank definition, a clean documented rejection at that point
-would itself count as the Rank D result — but that classification
-has not happened yet. There is no save-playing claim to make.
+and [Phase 4 results](../README.md#phase-4-results-so-far)). Rank EX
+was not assessed — the run's endpoint was still TIPS LOADING into
+battle. What is **not** recorded: existing-save transfer (引継ぎ) was
+not tested — this was a fresh install's first login, so there is no
+save-playing claim to make. On Play Integrity: a
+`requestIntegrityToken` ran during the download (guest 17:48:30,
+callback 17:48:36); no integrity rejection dialog was observed and
+`TopLogin` still completed — no token success/failure claim beyond
+that. No promises beyond the recorded fresh-install result.
 
 Project non-goals that bound any answer here: no bypassing Play
 Integrity / anti-tamper, no redistributing FGO or Android images,

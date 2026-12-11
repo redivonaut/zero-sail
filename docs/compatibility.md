@@ -55,9 +55,13 @@ Zero Sail.
 ## 3. Per-guest Rank results
 
 Mirrors the [README Phase 4 table](../README.md#phase-4-results-so-far)
-(FGO 2.141.1). "Furthest reached" is exactly as recorded there; the
-Bliss 16 TCG classification is still in progress, and **no guest has
-reached Rank B (title rendered) or Rank D (login) yet**.
+(FGO 2.141.1). "Furthest reached" is exactly as recorded there. On
+Bliss 16/TCG the 2026-12-11 classification run reached **Rank B**
+(title rendered, touch verified) and **Rank D** (login reached on a
+fresh install: `TopLogin` completed, tutorial flow to `BattleScene`
+setup; Rank EX not assessed). On Bliss 15 (ARM32) the furthest
+recorded point remains Rank C+ (download complete) with Rank B−
+attempted — title loading reached, title never rendered.
 
 | Guest | Bundle | Accelerator | Furthest reached | First blocker | Evidence |
 |---|---|---|---|---|---|
@@ -65,12 +69,16 @@ reached Rank B (title rendered) or Rank D (login) yet**.
 | BlissOS 15.9.2 (Android 12) | armeabi-v7a | WHPX | Download complete (Rank C+) | Title-load crash: 32-bit VA exhaustion | [README: Bliss 15 ARM32](../README.md#bliss-15--download-completes-title-load-crashes-arm32) |
 | BlissOS 15.9.2 | arm64-v8a | WHPX | Installs only | Instant SIGSEGV `0xdead0000` in UnityMain | [README: Bliss 15](../README.md#bliss-15--download-completes-title-load-crashes-arm32) |
 | BlissOS 16.9.7 (Android 13) | arm64-v8a | WHPX | Installs only | `ndk_translation` F16C check; SIGILL if VEX exposed | [README: Bliss 16 / TCG](../README.md#bliss-16--arm64-needs-tcg-on-this-host) |
-| BlissOS 16.9.7 | arm64-v8a | TCG, `-cpu max` | Connecting → data-update dialog, downloading (Rank C) — **classification in progress** | Just slow; title/login not yet classified | [README: Bliss 16 / TCG](../README.md#bliss-16--arm64-needs-tcg-on-this-host) |
+| BlissOS 16.9.7 | arm64-v8a | TCG, `-cpu max` | Login reached — tutorial flow to `BattleScene` setup (Rank B title rendered + Rank D login) | TCG load times (~15 min title LOADING; endpoint still TIPS LOADING into battle); WHPX arm64 blocked upstream | [README: Bliss 16 / TCG](../README.md#bliss-16--arm64-needs-tcg-on-this-host) |
 
 Rank scale (S/A/C/B/D/EX, `+`/`−` modifiers): see
 [README rank scale](../README.md#rank-scale-what-done-means-for-research).
 A clean, documented Play Integrity rejection would count as Rank D;
-no such result is recorded yet.
+the recorded Bliss 16 Rank D result is instead a completed
+fresh-install login (existing-save transfer untested). A
+`requestIntegrityToken` ran during that run's download; no integrity
+rejection dialog was observed and `TopLogin` still completed — no
+token success/failure claim beyond that.
 
 ### Explicitly untested combinations
 

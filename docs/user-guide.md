@@ -11,9 +11,9 @@ in [troubleshooting.md](troubleshooting.md).
 
 Rank terms below follow the [README rank scale](../README.md#rank-scale-what-done-means-for-research):
 **S** Android boots, **A** FGO launches, **C** asset download
-progresses, **B** title renders, **D** login reached. No guest has
-reached Rank B or Rank D yet; title/login classification is still in
-progress.
+progresses, **B** title renders, **D** login reached. Bliss 16 under
+TCG reached both Rank B and Rank D on 2026-12-11 (see
+[README Phase 4](../README.md#phase-4-results-so-far)).
 
 ## 1. Install prerequisites
 
@@ -192,12 +192,14 @@ tapped.
 
 After START, the game shows its download progress (a `%` screen) for
 the 1.37 GB data update, then a LOADING screen on the way to the
-title. Title and login are the unknowns: **no guest has reached
-Rank B (title rendered) or Rank D (login) yet**, and Bliss 16
-title/login classification is still under way under TCG. Treat any
-long LOADING screen as "not yet classified", not as a hang you need
-to fix — screendumps, logcat and smaps from the run are how it gets
-classified (see [diagnostics.md](diagnostics.md)).
+title. On Bliss 16/TCG the title rendered after a long LOADING screen
+(about 15 minutes measured) and the fresh-install login completed
+(TopLogin, then tutorial scenes); see
+[README Phase 4](../README.md#phase-4-results-so-far). Other guests
+top out earlier (Bliss 15: download complete, then a title-load
+crash). Treat any long LOADING screen as a slow load in progress, not
+a hang you need to fix — screendumps, logcat and smaps from the run
+show which stage it is in (see [diagnostics.md](diagnostics.md)).
 
 ## 7. How long things take (measured, not promised)
 

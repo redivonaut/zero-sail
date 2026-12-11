@@ -15,10 +15,13 @@ Not a finished product; see the rank scale below.
   FGO **launches (Rank A)**. On Bliss 15 (ARM32) the 1.37 GB download
   completes — **Rank C+** — then the game crashes loading the title screen
   (Rank B− attempted: title loading reached, title never rendered).
-- **Still in progress:** on Bliss 16 (arm64) under TCG (software emulation,
-  slow), FGO is downloading toward Rank C; title/login classification is
-  still under way. **No guest has reached Rank B (title rendered) or
-  Rank D (login) yet.**
+- **Classification update (2026-12-11):** on Bliss 16 (arm64) under TCG
+  (software emulation, slow), FGO reached **Rank B** (title rendered,
+  touch verified) and **Rank D** (login reached on a fresh install:
+  `TopLogin` completed, tutorial flow entered through to
+  `BattleScene` setup). Bliss 15 remains at Rank C+ with Rank B−
+  attempted (title loading reached, title never rendered). Rank EX
+  was not assessed — see [Phase 4 results](#phase-4-results-so-far).
 - **How to try it:** see [Usage](#usage) below. You supply your own FGO
   splits and Android images — nothing proprietary is bundled or downloaded.
 
@@ -49,9 +52,10 @@ Not a finished product; see the rank scale below.
 - [ ] **Phase 4 — FGO investigation** (`fgo-test`): install the user-supplied
       FGO splits, launch, classify from screendumps + logcat.
       **Result so far: Rank A solid wherever the bundle launches; Rank C+
-      (1.37 GB download completes) on Bliss 15 ARM32, Rank C download
-      under way on Bliss 16 under TCG; Ranks B/D not yet
-      reached on any guest.** Details and evidence:
+      (1.37 GB download completes) on Bliss 15 ARM32 (Rank B− attempted:
+      title loading reached, title never rendered); on Bliss 16 under
+      TCG, Rank B (title rendered, touch verified) and Rank D (login
+      reached on a fresh install, 2026-12-11).** Details and evidence:
       [Phase 4 results](#phase-4-results-so-far) below.
 - [ ] **Phase 5 — packaging / first-run UX** (planned): a release
       `zero-sail.exe` (`cargo build --release`, already verified) with a
@@ -71,11 +75,27 @@ dialog (1.37 GB) → title → login/tutorial.
 | Bliss 15.9.2 (Android 12) | armeabi-v7a | WHPX | Download complete (Rank C+) | Title-load crash: 32-bit VA exhaustion |
 | Bliss 15.9.2 | arm64-v8a | WHPX | Installs only | Instant SIGSEGV `0xdead0000` in UnityMain |
 | Bliss 16.9.7 (Android 13) | arm64-v8a | WHPX | Installs only | `ndk_translation` F16C check; SIGILL if VEX exposed |
-| Bliss 16.9.7 | arm64-v8a | TCG, `-cpu max` | Connecting → data-update dialog, downloading (Rank C) | Just slow; title/login not yet classified |
+| Bliss 16.9.7 | arm64-v8a | TCG, `-cpu max` | Login reached — tutorial flow to `BattleScene` setup (Rank B title rendered + Rank D login) | TCG load times (~15 min title LOADING); WHPX arm64 blocked upstream |
 
-Rank D (login) has not been reached on any guest. Play Integrity token
-requests already fail in-guest; a clean documented rejection there counts
-as Rank D.
+**Rank D achieved on Bliss 16/TCG (2026-12-11, fresh install).** The
+guest-log evidence is `TopLoginRequest:requestCompleted` +
+`NetworkManager:EndTopLogin` (guest 18:39:44), followed by the scene
+chain `TerminalScene` → `FollowerScene` (18:53:09) →
+`PartyOrganizationScene` (18:53:36) → `BattleScriptScene` +
+`SendStartQuestToAdManager` (18:54:26) → `BattleScene` + `StartBattle`
++ `BattleSetupRequest:requestCompleted` (18:57:19). The operator tapped
+story SKIP + はい confirm (host 19:10:34–19:11:24); the endpoint frame
+was TIPS LOADING into battle, with no crash/tombstone lines. Rank EX
+is **not** claimed: battle's first frame was not framed (setup
+completed, still TIPS-loading at the endpoint). Honest caveat: the
+Terminal home UI itself sat behind identical white transition frames
+(late rounds 26–41), so the progression evidence is the logcat scene
+chain plus the story/TIPS frames. A Play Integrity
+`requestIntegrityToken` ran during the download (guest 17:48:30,
+callback 17:48:36); no integrity rejection dialog was observed and
+`TopLogin` still completed — no token success/failure claim beyond
+that. Existing-save transfer (引継ぎ) was **not** tested: this was a
+fresh install's first login.
 
 ### Blockers fixed along the way
 
@@ -150,6 +170,40 @@ already-translated workload). Classification therefore needs long runs
 (`--rounds` in the dozens; late-phase taps alternate centre / data-update
 START button so late dialogs still get tapped).
 
+**Outcome (2026-12-11 classification run completed).** The run was
+restored from the 77.4% download checkpoint (tag
+`bliss16-download-tcg-max-smp4-8192`, saved 18:18:47) via
+`fgo-test --skip-install` — the first full exercise of `--skip-install`
+**and** of `--snapshot-before-shutdown`. The download resumed in the
+restored session: 77.4% → 82.9% (host 18:28:36) → 90.2% (18:31:28) →
+97.7% (18:34:36) → complete by 18:35:33, with the restored connections
+recovering (per-file retry). The title LOADING screen (black +
+intermittent diamond spinner) took ~15 min; the title screen rendered
+at host 18:50:04 (guest log `TitleScene` 18:37:11; the guest clock lags
+the host by ~13–14 min), and touch input was verified (a tap advanced
+title → ToS dialog, and the agree tap worked). Title-load RSS grew
+from 1.62 GiB at LOADING start to ~2.65 GiB; VmSize was ~38 GiB (no VA
+wall). Login then completed as recorded above — `TopLogin` at guest
+18:39:44, the scene chain through to `BattleScene` setup at guest
+18:57:19, story SKIP + はい confirm tapped by the operator (host
+19:10:34–19:11:24), ending on a TIPS LOADING frame with no
+crash/tombstone lines: **Rank B achieved** (title rendered + touch)
+and **Rank D achieved** (login reached). Rank EX was not
+assessed/claimed — battle's first frame was not framed, the endpoint
+still being TIPS-loading — and the Terminal home UI itself was behind
+identical white transition frames (late rounds 26–41), so progression
+rests on the logcat scene chain + story/TIPS frames. Snapshots now on
+`bliss16-data.qcow2`: `bliss16-tcg-max-smp4-8192` (boot, 5.81 GiB),
+`bliss16-download-tcg-max-smp4-8192` (download 77%, 7.58 GiB),
+`bliss16-title-tcg-max-smp4-8192` (7.6 GiB, host 18:50:09, VM_CLOCK
+01:03:30), `bliss16-login-tcg-max-smp4-8192` (7.58 GiB, host 19:11:28,
+VM_CLOCK 01:22:20), and `bliss16-downloaded-tcg-max-smp4-8192`
+(7.58 GiB, host 19:12:58, VM_CLOCK 01:23:22 — the
+`--snapshot-before-shutdown` capture, its first use). The login
+snapshot is restore-verified:
+`boot-android --loadvm bliss16-login-tcg-max-smp4-8192` waited 27 s and its screendump
+matched the capture-time TIPS LOADING frame.
+
 To avoid paying the cold-boot cost every run, a booted guest can be
 snapshotted (`--snapshot-after-boot <tag>`; internal qcow2 `savevm`,
 5.81 GiB VM state) and restored with `--loadvm <tag>`: measured restore
@@ -157,14 +211,17 @@ was `waited 26s` to `boot_completed=1`, vs ~3 min cold. Note restore
 reverts the disk to the snapshot point, so post-snapshot
 installs/downloads are redone — snapshots save boot time, not game
 progress. `--snapshot-before-shutdown <tag>` instead checkpoints at the
-end of a run (e.g. post-download) for the same kind of restore. Restoring
+end of a run (e.g. post-download) for the same kind of restore; it was
+first exercised at the end of the 2026-12-11 Bliss 16 classification
+run (the `downloaded` snapshot). Restoring
 a mid-download checkpoint via plain `fgo-test` would still reinstall and
 relaunch (killing the running game), so `fgo-test --skip-install` resumes
 a restored session instead: it skips install-multiple, the Houdini
 push/wait, the snapshot-after-boot capture, and the monkey launch (preserving the restored logcat to a file first), and lets the
-drive/late phases shepherd the already-running app. Whether a restored
-download's network connections resume cleanly is exactly what the
-in-progress Bliss 16 classification run measures. Keyguard
+drive/late phases shepherd the already-running app. That resume is now
+proven: in the 2026-12-11 run, `--skip-install` restored the 77.4%
+download checkpoint and the download resumed to completion — the
+restored connections recovered (per-file retry). Keyguard
 unlock now also sends a swipe-up, which snapshot-restored Bliss 16
 guests need.
 

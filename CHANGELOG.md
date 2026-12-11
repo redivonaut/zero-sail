@@ -64,7 +64,17 @@ icon, installer, first-run UX) is planned but undecided; see
     point.
   - `--snapshot-before-shutdown <tag>`: end-of-run checkpoint hook
     (e.g. post-download state), implemented and unit-tested; first
-    full classification-run use still pending.
+    full classification-run use completed 2026-12-11 (the `downloaded`
+    snapshot, 7.58 GiB on `bliss16-data.qcow2`, host 19:12:58,
+    VM_CLOCK 01:23:22, at the end of the Bliss 16/TCG classification
+    run). The run's `login` snapshot (tag `bliss16-login`) is
+    restore-verified: `--loadvm bliss16-login` waited 27 s and its
+    screendump matched the capture-time TIPS LOADING frame.
+  - `--skip-install` (`fgo-test` only): resume mode for `--loadvm`,
+    first fully exercised 2026-12-11 — restored the 77.4% download
+    checkpoint (`bliss16-download-tcg-max-smp4-8192`, saved 18:18:47)
+    and the download resumed to completion in the restored session
+    (restored connections recovered, per-file retry).
   - Swipe-up lock-screen unlock appended to both unlock sequences
     (snapshot-restored Bliss 16 guests need it; dismiss without the
     swipe did not unlock).
@@ -78,13 +88,26 @@ icon, installer, first-run UX) is planned but undecided; see
   - Results so far, recorded once in
     [README Phase 4 results](README.md#phase-4-results-so-far):
     Rank A (launch) reached wherever the bundle launches; the
-    1.37 GB download completes on Bliss 15 ARM32 (Rank C+), followed
+    1.37 GB download completes on Bliss 15 ARM32 (Rank C+; Rank B−
+    attempted — title loading reached, title never rendered), followed
     by a deterministic title-load crash attributed to 32-bit
-    virtual-address exhaustion (title screen never rendered);
-    Bliss 16 arm64 under TCG progresses through disclaimer and
-    CONNECTING into the data-update download (Rank C). Ranks B and D
-    have not been reached on any guest; Bliss 16 title/login
-    classification is still under way.
+    virtual-address exhaustion; Bliss 16 arm64 under TCG reached
+    Rank B (title rendered, touch verified) and Rank D (login reached
+    on a fresh install) on 2026-12-11 — see the next entry.
+  - **Bliss 16/TCG classification run completed (2026-12-11):**
+    restored from the 77.4% download checkpoint via
+    `fgo-test --skip-install`; the download resumed to completion,
+    the ~15 min title LOADING rendered the title screen (Rank B,
+    touch verified), `TopLogin` completed and the tutorial flow
+    reached `BattleScene` setup (Rank D), ending on a TIPS LOADING
+    frame into battle with no crash/tombstone lines. Rank EX was not
+    assessed/claimed (battle's first frame not framed). Caveat: the
+    Terminal home UI sat behind identical white transition frames, so
+    progression rests on the logcat scene chain + story/TIPS frames.
+    A Play Integrity `requestIntegrityToken` ran during the download;
+    no rejection dialog was observed and `TopLogin` still completed
+    (no token success/failure claim beyond that). Existing-save
+    transfer (引継ぎ) was not tested — a fresh install's first login.
   - Blockers fixed or characterised along the way: silent-backend
     `intel-hda` audio device (fixes the CRIWARE null-sample-rate
     crash), immersive-mode confirmation pre-seeding plus a reactive
