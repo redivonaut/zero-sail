@@ -3,48 +3,23 @@
 A Rust supervisor/launcher exploring how far the Fate/Grand Order Android APK
 gets under a general-purpose emulator on PC — and exactly where/why it blocks.
 Windows-first (QEMU `whpx` accelerator), portable to Linux (`kvm`) and
-macOS (`hvf`) later. Not a finished product; see the tiers below.
+macOS (`hvf`) later. Not a finished product; see the rank scale below.
 
 ## Status
 
-- [x] **Phase 0 — hardware probe** (`src/probe.rs`): OS/arch, CPUID-based
-      virtualization detection (AMD SVM / nested paging, Intel VMX), memory,
-      disks, recommended QEMU accelerator.
-- [x] **Phase 1 — QEMU supervisor** (`src/supervisor.rs`): locate
-      `qemu-system-x86_64`, build launch args, dry-run `plan`, and `smoke`
-      (spawn QEMU under WHPX with no guest, QMP status/version check, clean
-      quit).
-- [x] **Phase 2a — tiny Linux boot** (`boot-linux`): boot an Alpine
-      `linux-virt` kernel + BusyBox initramfs (`scripts/prepare-linux-smoke.py`
-      builds them into `images/`), capture the serial log, PASS iff the
-      guest `/init` prints its sentinel marker and powers off. Proves guest
-      code actually executes under WHPX/KVM/HVF.
-- [x] **Phase 2b — Android boot** (`boot-android`): Android-x86 9.0-r2
-      live-boots headlessly under WHPX (direct kernel boot + ISO CD-ROM,
-      `scripts/prepare-android.py`; 16G qcow2 created on first run) and
-      reaches `sys.boot_completed=1` over adb — **Tier S**. Key findings:
-      `-cpu` must stay `qemu64` (`host`/`max` trip a WHPX XSAVE bug); the
-      guest NIC (`wifi_eth`) never gets an IPv4 address and netd's policy
-      routing ignores the main table, so the harness types setup commands
-      into the root serial-console shell over a TCP socket (static
-      10.0.2.15, routes into `legacy_*`/`1004` tables, adbd on TCP 5555).
-- [x] **Phase 3 — display + input**: SDL window (`--window` on
-      `boot-android`/`fgo-test`/`smoke`; verified via `smoke --window`),
-      plus headless QMP screendumps + adb `input` driving, which remains
-      the automated research path. VNC not implemented.
-- [x] **Phase 2c — persistent `/data`** (`DATA=/dev/sda1`): the initrd
-      mounts `DATA=` verbatim and never formats, so on first use the harness
-      boots the Phase 2a Alpine guest as a one-shot formatter
-      (`zero-sail-format-data` cmdline token): it insmods `sd_mod.ko`,
-      hand-writes an MBR (single Linux partition at sector 2048), formats
-      ext4 with real e2fsprogs `mke2fs`, and powers off. Later boots detect
-      the ext4 superblock (host-side `qemu-img dd` read) and reuse the disk
-      untouched — apps/settings/downloads now persist across runs.
+- [x] **Phase 0 — hardware probe** (`src/probe.rs`): OS/arch, virtualization detection, memory/disks, recommended QEMU accelerator.
+- [x] **Phase 1 — QEMU supervisor** (`src/supervisor.rs`): locate `qemu-system-x86_64`, build launch args, dry-run `plan`, and `smoke` (QMP check, clean quit).
+- [x] **Phase 2a — tiny Linux boot** (`boot-linux`; `scripts/prepare-linux-smoke.py`): PASS = sentinel marker in serial log.
+- [x] **Phase 2b — Android boot** (`boot-android`; `scripts/prepare-android.py`): Android-x86 9.0-r2 reaches `sys.boot_completed=1` over adb — **Rank S**.
+      Key findings: `-cpu` must stay `qemu64` (`host`/`max` trip WHPX XSAVE bug); NIC/policy-routing workaround: serial-console socket + static 10.0.2.15 + adbd on TCP 5555.
+- [x] **Phase 3 — display + input**: SDL `--window` plus headless QMP screendumps/adb `input`; VNC not implemented.
+- [x] **Phase 2c — persistent `/data`** (`DATA=/dev/sda1`): one-shot Alpine formatter guest creates MBR + ext4 on first use;
+      later boots reuse the disk untouched, so apps/settings/downloads persist.
 - [ ] **Phase 4 — FGO investigation** (`fgo-test`): install the user-supplied
       FGO splits, launch, classify from screendumps + logcat.
-      **Result so far: Tier A solid wherever the bundle launches; Tier C
-      (1.37 GB download completes) on Bliss 15 ARM32, download under way
-      (79.1% observed) on Bliss 16 under TCG; Tiers B/D not yet
+      **Result so far: Rank A solid wherever the bundle launches; Rank C+
+      (1.37 GB download completes) on Bliss 15 ARM32, Rank C download
+      under way on Bliss 16 under TCG; Ranks B/D not yet
       reached on any guest.** Details and evidence:
       [Phase 4 results](#phase-4-results-so-far) below.
 - [ ] **Phase 5 — packaging / first-run UX** (planned): a release
@@ -61,15 +36,15 @@ dialog (1.37 GB) → title → login/tutorial.
 
 | Guest | Bundle | Accelerator | Furthest reached | First blocker |
 |---|---|---|---|---|
-| Android-x86 9.0-r2 | armeabi-v7a | WHPX | Disclaimer (Tier A) | Post-disclaimer stall, see below |
-| Bliss 15.9.2 (Android 12) | armeabi-v7a | WHPX | Download complete (Tier C) | Title-load crash: 32-bit VA exhaustion |
+| Android-x86 9.0-r2 | armeabi-v7a | WHPX | Disclaimer (Rank A) | Post-disclaimer stall, see below |
+| Bliss 15.9.2 (Android 12) | armeabi-v7a | WHPX | Download complete (Rank C+) | Title-load crash: 32-bit VA exhaustion |
 | Bliss 15.9.2 | arm64-v8a | WHPX | Installs only | Instant SIGSEGV `0xdead0000` in UnityMain |
 | Bliss 16.9.7 (Android 13) | arm64-v8a | WHPX | Installs only | `ndk_translation` F16C check; SIGILL if VEX exposed |
-| Bliss 16.9.7 | arm64-v8a | TCG, `-cpu max` | Connecting → data-update dialog, downloading (79.1% observed) | Just slow; title/login not yet classified |
+| Bliss 16.9.7 | arm64-v8a | TCG, `-cpu max` | Connecting → data-update dialog, downloading (Rank C) | Just slow; title/login not yet classified |
 
-Tier D (login) has not been reached on any guest. Play Integrity token
+Rank D (login) has not been reached on any guest. Play Integrity token
 requests already fail in-guest; a clean documented rejection there counts
-as Tier D.
+as Rank D.
 
 ### Blockers fixed along the way
 
@@ -114,8 +89,8 @@ but it never advances. Evidence (Houdini 9):
 ### Bliss 15 — download completes, title load crashes (ARM32)
 
 Houdini is in-system here, and the stall above disappears: disclaimer →
-data-update prompt → **1.37 GB download completes (Tier C)** → deterministic
-crash while loading the title screen on the graphics thread:
+data-update prompt → **1.37 GB download completes (Rank C+)** → deterministic
+crash while loading the title screen on the graphics thread (Rank B− attempted: title loading reached, crashed before the title rendered):
 
 - `malloc(16777240) failed` → `std::bad_alloc` (fallback signature: null
   deref in `libhoudini.so`), independent of guest RAM (6/8/10 GiB).
@@ -243,10 +218,14 @@ cargo run -- boot-android --guest bliss16 --accel tcg --cpu max --memory 8192 --
 cargo test                    # unit tests (accel selection, QEMU args)
 ```
 
-## Success tiers (what "done" means for research)
+## Rank scale (what "done" means for research)
+
+Formerly called tiers; the letters are retained.
 
 Listed in the order the game flow reaches them (download before title,
-despite the B/C lettering):
+despite the B/C lettering). Modifiers: + = milestone fully completed
+(exceeds the minimum definition); − = milestone entered but not achieved
+(e.g. its loading screen/dialog reached, the milestone itself not rendered).
 
 - **S** — Android boots under this launcher
 - **A** — FGO installs/launches (splash screen)
@@ -254,6 +233,9 @@ despite the B/C lettering):
 - **B** — Title screen renders, touch input works
 - **D** — Login reached (integrity/emulator checks may block here; a clean,
       documented rejection is a valid result)
+- **EX** — beyond the standard scale: reserved for results past Rank D
+      (e.g. sustained tutorial/gameplay). Unquantifiable/outside this
+      ladder; not assessed or reached in this prototype.
 
 ## Prerequisites (Phase 1+)
 

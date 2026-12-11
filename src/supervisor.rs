@@ -1240,7 +1240,7 @@ impl AndroidSession {
             // initrd mounts the DATA= device verbatim and never formats, so
             // a blank disk must be partitioned+ext4-formatted first (one-shot
             // Alpine formatter guest). Already-formatted disks are reused
-            // untouched — this is the persistence path for Tier C downloads.
+            // untouched — this is the persistence path for Rank C downloads.
             let wants_data = cfg
                 .append
                 .as_deref()
@@ -1742,7 +1742,7 @@ pub fn run_android_boot(
 
     if session.boot_completed {
         steps.push(
-            "boot-android OK: Android booted (sys.boot_completed=1 over adb); Tier S reached"
+            "boot-android OK: Android booted (sys.boot_completed=1 over adb); Rank S reached"
                 .to_string(),
         );
         Ok(steps.join("\n"))
@@ -1835,7 +1835,7 @@ fn capture_smaps(s: &AndroidSession, dir: &Path, label: &str) -> String {
 
 /// Phase 4 discrimination test: boot Android (live image), install the given
 /// APK splits with `adb install-multiple`, launch FGO via monkey, and
-/// classify the result (install failure / not launched / launched = Tier A)
+/// classify the result (install failure / not launched / launched = Rank A)
 /// from foreground-activity dumps, screendumps, and logcat. The full logcat
 /// dump is saved next to the screendumps as `fgo-logcat.txt`.
 pub fn run_fgo_test(
@@ -2324,7 +2324,7 @@ pub fn run_fgo_test(
     } else {
         s.steps.push("skipping strace: no guest serial shell (diag never sent)".to_string());
     }
-    // --- Drive input toward Tier B/C ---------------------------------------
+    // --- Drive input toward Rank B/C ---------------------------------------
     // The opening disclaimer screen is static (identical frames 12s-45s):
     // it advances on tap. Dismiss the immersive-mode confirmation toast,
     // then tap center at intervals, screendumping after each tap so the
@@ -2572,13 +2572,13 @@ pub fn run_fgo_test(
         .into())
     } else if launched && !init_failed {
         s.steps.push(
-            "fgo-test OK: FGO installed and launched (foreground activity is FGO, no native-load failure in logcat); Tier A reached"
+            "fgo-test OK: FGO installed and launched (foreground activity is FGO, no native-load failure in logcat); Rank A reached"
                 .to_string(),
         );
         Ok(s.steps.join("\n"))
     } else if launched && init_failed {
         Err(format!(
-            "{}\nfgo-test BLOCKED AT INIT: FGO activity launched (Tier A by the letter) but the game \
+            "{}\nfgo-test BLOCKED AT INIT: FGO activity launched (Rank A by the letter) but the game \
              failed to initialize — native library load failure in logcat (see highlights above; \
              typically the ARM bridge not engaging for a dlopen, e.g. 'unexpected e_machine')",
             s.steps.join("\n")

@@ -45,7 +45,7 @@ USAGE:
                              Phase 4 discrimination test: install the APK
                              splits in DIR (extracted from the user's .xapk)
                              with adb install-multiple, launch FGO, capture
-                             screendumps + logcat, classify the tier.
+                             screendumps + logcat, classify the rank.
                              Default apk-dir: images/fgo/armeabi_v7a.
                              `--guest bliss` uses the BlissOS 15 profile
                              (separate data disk; in-system ARM bridge)
