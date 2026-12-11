@@ -278,7 +278,9 @@ Defaults: `--port 4444`, `--seconds 30`, `--interval 0.25`,
 `--out images/fps-burst`. The script (stdlib-only) holds one QMP
 connection to `127.0.0.1:<port>` for the burst, negotiates
 `qmp_capabilities`, then repeatedly issues `screendump` (PNG
-first, PPM fallback — the supervisor's pattern) at `--interval`
+first, PPM fallback — the supervisor's format order; unlike the
+supervisor, this script holds one QMP connection for the whole
+burst) at `--interval`
 for the window. It never sends a QMP quit/shutdown command; it
 disconnects when done. Because the connection is held for the
 whole burst, run it between supervisor operations, per the
@@ -304,13 +306,17 @@ The closing summary block (pasteable into docs/PRs) reports:
 
 How to read it:
 
-- The distinct-frame FPS is an **upper bound**, not a
-  renderer-reported number: every distinct sampled frame is
-  counted as if it were a newly rendered frame. It is also
-  sampling-capped at 1/interval (~4 samples/s at the default
-  0.25 s), so a distinct-frame ratio near 1.000 means the
-  measurement saturated — shorten `--interval` and rerun before
-  comparing.
+- The distinct-frame FPS is an **optimistic sampled-frame
+  rate**, not a renderer-reported number: every distinct sampled
+  frame is counted as if it were a newly rendered frame. It is
+  not a strict upper bound for repeating frames, whose repeats
+  between samples are missed. It is also sampling-capped at
+  1/interval (~4 samples/s at the default 0.25 s), so a
+  distinct-frame ratio near 1.000 means the measurement
+  saturated — shorten `--interval` and rerun before comparing
+  (unless per-dump durations already exceed the interval, in
+  which case the burst is dump-bound and shortening will not
+  help; the printed effective sampling rate is the honest cap).
 - Identical consecutive hashes are ambiguous: they may mean a
   static scene, or rendering slower than the sampling interval
   (sub-frame-rate). This method cannot tell those apart.
@@ -319,7 +325,12 @@ How to read it:
   headline FPS uses wall-clock elapsed; the
   excluding-screendump-time figure subtracts the summed dump
   durations, but only part of a dump may pause the guest, so
-  treat that subtraction as an approximation.
+  treat that subtraction as an approximation. If screendump time
+  dominates the burst (≥90% of elapsed, or a one-frame burst),
+  the script marks that figure "not meaningful" instead of
+  printing an inflated number. A burst mixing PNG and PPM frames
+  also gets a caution: hashes cover raw encoded bytes, so a
+  format switch can look like a picture change.
 - Valid targets are animated screens: the title screen (drifting
   diamond particles over a cloud background) and login, if
   reached. Static screens under-read — the LOADING spinner has

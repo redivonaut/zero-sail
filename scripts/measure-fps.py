@@ -16,9 +16,11 @@ pattern as ``screendump`` in src/supervisor.rs) at ``--interval``
 for ``--seconds``. Each saved frame's raw bytes are hashed with
 SHA-256; changed hashes mean the picture changed between samples.
 
-The headline estimate is distinct hashes / elapsed wall time. It is
-an UPPER BOUND, not a renderer-reported FPS (see the caveats printed
-in the summary block). This script never asks QEMU to shut down: it
+The headline estimate is distinct hashes / elapsed wall time. Treat
+it as an optimistic sampled-frame rate, not a renderer-reported FPS
+and not a strict upper bound when frames repeat between samples (see
+the caveats printed in the summary block). This script never asks
+QEMU to shut down: it
 holds one QMP connection for the burst, then disconnects. Because
 the connection is held for the whole window, run it between
 supervisor operations (see "QMP notes" in docs/diagnostics.md), not
@@ -31,6 +33,7 @@ Usage:
 import argparse
 import hashlib
 import json
+import math
 import socket
 import sys
 import time
@@ -206,8 +209,27 @@ def print_summary(
     ratio = distinct / frames if frames else 0.0
     dump_total = sum(dump_durations)
     net_elapsed = elapsed - dump_total
+    dump_fraction = dump_total / elapsed if elapsed > 0 else 0.0
+    # If screendumps dominate the burst, elapsed-minus-dump-total is
+    # only scheduling slack and the excl.-screendump figure explodes.
+    # Suppress it rather than printing an absurd FPS.
+    net_collapsed = frames <= 1 or net_elapsed <= 0 or dump_fraction >= 0.9
     fps_wall = distinct / elapsed if elapsed > 0 else 0.0
-    fps_net = distinct / net_elapsed if net_elapsed > 0 else 0.0
+    fps_net = (
+        distinct / net_elapsed
+        if net_elapsed > 0 and not net_collapsed
+        else 0.0
+    )
+    if net_collapsed:
+        fps_net_text = (
+            "not meaningful (denominator collapsed: "
+            f"{net_elapsed:.3f}s excluding {dump_total:.3f}s of "
+            f"screendump time in a {elapsed:.3f}s burst; "
+            "lengthen --interval and rerun)"
+        )
+    else:
+        fps_net_text = f"{fps_net:.2f}"
+    mixed_formats = png_count > 0 and ppm_count > 0
     changed_fps = changed_count / elapsed if elapsed > 0 else 0.0
     sample_rate = frames / elapsed if elapsed > 0 else 0.0
     if dump_durations:
@@ -251,7 +273,7 @@ def print_summary(
         f"estimated animated FPS (distinct hashes / elapsed): {fps_wall:.2f}",
         (
             "estimated animated FPS excl. screendump time "
-            f"(distinct / (elapsed - screendump total)): {fps_net:.2f}"
+            f"(distinct / (elapsed - screendump total)): {fps_net_text}"
         ),
         (
             "consecutive-change FPS (frames differing from previous "
@@ -259,16 +281,24 @@ def print_summary(
         ),
         f"formats: {png_count} PNG, {ppm_count} PPM",
         "caveats:",
-        "- Estimated animated FPS is an UPPER BOUND, not a "
-        "renderer-reported FPS: every distinct sampled frame is "
-        "counted as if it were a newly rendered frame.",
+        "- Estimated animated FPS is an optimistic sampled-frame "
+        "rate, not a renderer-reported FPS: every distinct sampled "
+        "frame is counted as if it were a newly rendered frame. It "
+        "is not a strict upper bound for repeating frames, whose "
+        "repeats between samples are missed.",
         "- Identical consecutive hashes may mean a static scene OR "
         "rendering slower than the sampling interval "
         "(sub-frame-rate); this method cannot tell those apart.",
         "- Screendump itself pauses/occupies the guest briefly and "
         "takes time; per-dump durations are recorded above. Only "
         "part of a dump may pause the guest, so the "
-        "excluding-screendump-time figure is an approximation.",
+        "excluding-screendump-time figure is an approximation."
+        + (
+            " In this burst screendump time dominated, so that "
+            "figure is marked not meaningful above."
+            if net_collapsed
+            else ""
+        ),
         f"- Sampling is capped at 1/interval (~{cap:.2f}/s): a "
         "distinct-frame ratio near 1.000 means the measurement is "
         "sampling-limited and the true animated rate may be higher.",
@@ -277,6 +307,14 @@ def print_summary(
         "reliable cross-check here (see docs/diagnostics.md).",
         "--- end FPS measurement ---",
     ]
+    if mixed_formats:
+        lines.insert(
+            -1,
+            "- Mixed PNG/PPM frames in this burst: hashes cover raw "
+            "encoded bytes, so a format switch can look like a "
+            "picture change even on a static screen; treat "
+            "distinct/changed counts cautiously.",
+        )
     print("\n".join(lines))
 
 
@@ -286,8 +324,9 @@ def main(argv=None):
             "Estimate animated FPS from a burst of QMP screendumps: "
             "hash each frame (SHA-256 of the raw file bytes) and "
             "report distinct hashes over elapsed time. The result "
-            "is an upper bound, not a renderer-reported FPS; "
-            "gfxinfo undercounts Unity's own surface here."
+            "is an optimistic sampled-frame estimate, not a "
+            "renderer-reported FPS; gfxinfo undercounts Unity's "
+            "own surface here."
         ),
         epilog=(
             "Example: python scripts/measure-fps.py "
@@ -327,10 +366,10 @@ def main(argv=None):
 
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
-    if args.seconds <= 0:
-        parser.error("--seconds must be > 0")
-    if args.interval <= 0:
-        parser.error("--interval must be > 0")
+    if not math.isfinite(args.seconds) or args.seconds <= 0:
+        parser.error("--seconds must be > 0 and finite")
+    if not math.isfinite(args.interval) or args.interval <= 0:
+        parser.error("--interval must be > 0 and finite")
 
     started_wall = datetime.now()
     client = None

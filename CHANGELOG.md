@@ -135,6 +135,22 @@ icon, installer, first-run UX) is planned but undecided; see
   alternate centre taps with the data-update START button position,
   so dialogs appearing well into the late phase on TCG guests still
   get tapped.
+- **Boot optimization Phase 1 completed (2026-12-11):** same-session
+  cold-boot matrix on Bliss 16/TCG recorded in
+  [docs/optimization.md](docs/optimization.md) — no winner. Baseline
+  E0 (`tcg, max, smp4, 8192`) remained fastest (watcher
+  `boot_completed` 125.6 s, supervisor `waited 121s`); `--smp 8`,
+  minimal-CPU ±AVX, `tb-size=2048`, and `--memory 6144` were all
+  slower or no better, so the baseline tuple is retained and no
+  changed-tuple Phase 2 run/snapshots were triggered.
+- **Helper-script hardening:** `watch-boot.py` now rejects `adb:`-
+  prefixed stderr as an adbd answer, validates finite
+  `--interval`/`--timeout`, and documents exit codes (130 Ctrl-C,
+  argparse 2); `measure-fps.py` marks the
+  excluding-screendump-time FPS "not meaningful" when dump time
+  collapses its denominator, warns on mixed PNG/PPM bursts, and
+  the distinct-frame figure is described as an optimistic
+  sampled-frame rate rather than a strict upper bound.
 - Completed Phase 0–3 and 2c entries in the README Status list
   compressed, keeping the load-bearing findings inline.
 

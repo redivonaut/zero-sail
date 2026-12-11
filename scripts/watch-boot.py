@@ -26,10 +26,12 @@ property is still empty) and for the first ``boot_completed=1``.
 
 Exit codes: 0 once ``boot_completed=1`` is observed; 2 when
 ``--timeout`` (default 900 s) elapses first; 1 when adb cannot be
-found. No third-party dependencies.
+found; 130 on Ctrl-C. Argument validation errors also exit 2
+(argparse). No third-party dependencies.
 """
 
 import argparse
+import math
 import shutil
 import subprocess
 import sys
@@ -93,10 +95,10 @@ def main() -> int:
         "before boot_completed=1 (default: %(default)s)",
     )
     args = parser.parse_args()
-    if args.interval <= 0:
-        parser.error("--interval must be positive")
-    if args.timeout <= 0:
-        parser.error("--timeout must be positive")
+    if not math.isfinite(args.interval) or args.interval <= 0:
+        parser.error("--interval must be positive and finite")
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        parser.error("--timeout must be positive and finite")
 
     # Elapsed times below are measured from here, i.e. from script
     # start: start the watcher just before launching QEMU.
@@ -138,7 +140,7 @@ def main() -> int:
         answered = (
             rc == 0
             and not out.startswith(("error:", "adb:"))
-            and not err.startswith("error:")
+            and not err.startswith(("error:", "adb:"))
         )
         if answered:
             value = out.split()[0] if out.split() else ""

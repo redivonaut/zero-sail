@@ -5,8 +5,8 @@ classification baseline recorded in
 [README Phase 4 results](../README.md#phase-4-results-so-far). This
 page is the experiment plan and results record; measured numbers below
 are the 2026-12-11 baseline set (Bliss 16.9.7, QEMU 11.1.0,
-Ryzen 7 5700X3D host). Nothing beyond that baseline set is claimed
-here — Phase 1 and Phase 2 results are filled in as runs happen.
+Ryzen 7 5700X3D host). Phase 1 results below are the 2026-12-11
+same-session matrix; Phase 2 is conditional on a Phase 1 winner.
 
 ## Principle: one variable, cold boots first
 
@@ -70,7 +70,8 @@ python scripts/watch-boot.py --addr 127.0.0.1:5555 --interval 5 --timeout 900
 
 (Add `--adb <path>` if `adb` is not on `PATH`. The watcher prints the
 first-adbd-answer and `boot_completed=1` lines with elapsed seconds,
-exits 0 on boot, 2 on its own overall timeout.)
+exits 0 on boot, 2 on its own overall timeout, 1 if adb cannot be
+found, and 130 on Ctrl-C; argparse validation errors also exit 2.)
 
 Terminal B — the experiment itself, in the baseline shape with exactly
 one element changed (full commands in the matrix below). Baseline
@@ -168,12 +169,12 @@ verdict, and screendump path in *notes*.
 
 | Config | adbd s | boot_completed s | Notes |
 |---|---|---|---|
-| Baseline: `tcg, max, smp4, 8192` | 130 (2m10s) | ≤194 (≤3m14s) | Cold; 15 s watcher poll in source measurement. Restore `waited` 26–29 s is a separate snapshot measurement, not this row. |
-| E1: `--smp 8` | | | |
-| E2a: minimal CPU +avx | | | |
-| E2b: minimal CPU −avx | | | |
-| E3: `tcg,thread=multi,tb-size=2048` | | | |
-| E4: `--memory 6144` | | | |
+| Baseline (E0): `tcg, max, smp4, 8192` | 100.0 | 125.6 | Phase 1 same-session re-measure (5 s watcher poll; supervisor `waited 121s`; PASS, Rank S; screendump `images\fgo-test\opt-E0-baseline.png`). Supersedes the historical 15 s-poll source measurement (adbd 130 s, boot_completed ≤194 s) for Phase 1 comparison. Restore `waited` 26–29 s is a separate snapshot measurement, not this row. |
+| E1: `--smp 8` | 125.6 | 151.6 | Supervisor `waited 143s`; PASS, Rank S; screendump `images\fgo-test\opt-E1-smp8.png`. |
+| E2a: minimal CPU +avx | 135.7 | 146.2 | Supervisor `waited 143s`; PASS, Rank S; screendump `images\fgo-test\opt-E2a-mincpu-avx.png`. |
+| E2b: minimal CPU −avx | 110.3 | 131.1 | Supervisor `waited 122s`; PASS, Rank S; screendump `images\fgo-test\opt-E2b-mincpu-noavx.png`. Adbd answered sooner than E0 after the first poll, but `boot_completed` was later — not a win by the rule below. |
+| E3: `tcg,thread=multi,tb-size=2048` | 135.7 | 156.7 | Supervisor `waited 154s`; PASS, Rank S; screendump `images\fgo-test\opt-E3-tb2048.png`. |
+| E4: `--memory 6144` | 125.5 | 156.7 | Supervisor `waited 153s`; PASS, Rank S; screendump `images\fgo-test\opt-E4-mem6144.png`. |
 | Discarded combined (`--smp 8` + `tb-size=256` + minimal CPU) | — (still offline at 620 s) | — | Regression; do not repeat or revive piecemeal beyond the single variables above. |
 
 **Picking the Phase 1 winner:** the lowest `boot_completed s` that
@@ -185,12 +186,25 @@ boot. If nothing beats the baseline row, there is no winner: keep the
 baseline tuple and do not combine "best of" changes, which would be
 an untested multi-variable config.
 
+**2026-12-11 Phase 1 result: no winner.** E0 baseline has the lowest
+watcher `boot_completed` (125.6 s) and the lowest supervisor `waited`
+(121 s). E2b's supervisor `waited` was within 1 s of baseline (122 s)
+but its watcher boot was 5.5 s later, and adbd answering sooner does
+not win on its own; E1, E2a, E3 and E4 were slower on both clocks
+(all still PASS, Rank S). Keep the baseline tuple
+(`tcg, cpu max, smp 4, memory 8192`, `q35`) and do not combine "best
+of" changes. Because there is no changed winner, Phase 2 below is not
+triggered by this matrix and no fresh changed-tuple snapshots are
+created.
+
 ## Phase 2 — one full cold `fgo-test` with the winner
 
 Exactly one full run, cold (no `--loadvm`, no `--skip-install`),
-carrying only the winner's single tuple change. Template — substitute
-the winner row's one changed element and tag, keep everything else at
-baseline:
+carrying only the winner's single tuple change. Status 2026-12-11:
+not triggered — Phase 1 had no winner (see above), so the baseline
+tuple remains adopted and no changed-tuple Phase 2 run or snapshots
+are planned from this matrix. Template — substitute the winner row's
+one changed element and tag, keep everything else at baseline:
 
 ```bash
 cargo run --quiet -- fgo-test --guest bliss16 --apk-dir images/fgo/arm64_v8a --accel <accel> --cpu <cpu> --memory <MB> --smp <N> --timeout 600 --rounds 30 --snapshot-after-boot <new-tag>
@@ -244,7 +258,7 @@ print all of these intervals itself.
 | LOADING minutes | Host time at download-done → host time at the title point. | ~15 min (18:35 → 18:50). |
 | Title RSS | VmRSS line in the `fgo-smaps-late*` capture taken at the title point (or the matching `fgo-smaps-drive*` if the title arrives during the drive phase); name the file used. See [diagnostics.md](diagnostics.md#automatic-captures-in-fgo-test). | 2.65 GiB |
 | Furthest point | Rank reached per the [README rank scale](../README.md#rank-scale-what-done-means-for-research), from the `fgo-test` summary, screendumps and logcat. | Rank D achieved (login through BattleScene setup, 2026-12-11). |
-| Boot cross-check | Watcher/supervisor boot times from Phase 1. | adbd 130 s; boot_completed ≤194 s. |
+| Boot cross-check | Watcher/supervisor boot times from Phase 1. | Phase 1 E0: adbd 100.0 s; boot_completed 125.6 s (watcher), supervisor `waited 121s`. Historical source measurement: adbd 130 s; boot_completed ≤194 s. |
 
 **Adoption rule:** adopt the winner's tuple only if the full run
 reaches at least the baseline furthest point and the Phase 2 metrics
