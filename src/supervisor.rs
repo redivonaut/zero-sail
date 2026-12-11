@@ -1681,6 +1681,47 @@ fn logcat_highlights(log: &str) -> Vec<String> {
     hits[start..].to_vec()
 }
 
+/// Capture /proc/<pid> memory evidence (status Vm* lines + smaps_rollup +
+/// full maps) via adb into fgo-smaps-<label>.txt / fgo-maps-<label>.txt next
+/// to the screendumps; returns a one-line summary for the step log.
+/// Best-effort: permission denials are recorded in the files, not fatal.
+/// Needs adb root (or permissive SELinux) for other-uid processes.
+fn capture_smaps(s: &AndroidSession, dir: &Path, label: &str) -> String {
+    let pid = s
+        .adb_shell("pidof com.aniplex.fategrandorder", Duration::from_secs(10))
+        .map(|o| o.split_whitespace().next().unwrap_or("").to_string())
+        .unwrap_or_default();
+    if pid.is_empty() {
+        return format!("smaps[{label}]: no game pid");
+    }
+    let status = s
+        .adb_shell(
+            &format!(
+                "grep -E 'VmSize|VmRSS|VmData|VmStk|Threads' /proc/{pid}/status 2>&1"
+            ),
+            Duration::from_secs(15),
+        )
+        .unwrap_or_default();
+    let rollup = s
+        .adb_shell(
+            &format!("head -20 /proc/{pid}/smaps_rollup 2>&1"),
+            Duration::from_secs(20),
+        )
+        .unwrap_or_default();
+    let maps = s
+        .adb_shell(&format!("cat /proc/{pid}/maps 2>&1"), Duration::from_secs(30))
+        .unwrap_or_default();
+    let _ = std::fs::write(
+        dir.join(format!("fgo-smaps-{label}.txt")),
+        format!("{status}\n{rollup}"),
+    );
+    let _ = std::fs::write(dir.join(format!("fgo-maps-{label}.txt")), &maps);
+    format!(
+        "smaps[{label}] pid={pid}: {}",
+        status.trim().replace('\n', " ")
+    )
+}
+
 /// Phase 4 discrimination test: boot Android (live image), install the given
 /// APK splits with `adb install-multiple`, launch FGO via monkey, and
 /// classify the result (install failure / not launched / launched = Tier A)
@@ -1735,6 +1776,16 @@ pub fn run_fgo_test(
         Duration::from_secs(15),
     );
     s.wait_seconds(Duration::from_secs(3));
+    // Try adb root (userdebug guests): root adb enables /proc/<pid>/maps and
+    // smaps capture for the memory-exhaustion analysis. Best-effort:
+    // production adbd refuses and stays shell-scoped; reconnect either way
+    // (adb root restarts adbd).
+    let _ = s.adb_raw(&["root"], Duration::from_secs(15));
+    s.wait_seconds(Duration::from_secs(3));
+    let _ = s.adb_raw(&["connect", &s.adb_addr], Duration::from_secs(10));
+    if let Some(u) = s.adb_shell("id -u", Duration::from_secs(10)) {
+        s.steps.push(format!("adb uid after root attempt: {}", u.trim()));
+    }
 
     // --- Houdini translator (must be in place before ARM .so loads) -------
     // Push while the install below runs; the guest nativebridge service
@@ -1952,7 +2003,9 @@ pub fn run_fgo_test(
     s.wait_seconds(Duration::from_secs(25));
     let sd2 = s.screendump(&screendump_dir.join("fgo-launch-45s.png"));
     s.steps.push(format!("screendump@45s: {sd2}"));
+    s.steps.push(capture_smaps(&s, screendump_dir, "45s"));
 
+    if s.serial_diag_sent {
     // --- Userspace stack sample (eu-stack) ----------------------------------
     // UnityMain burns CPU with zero network/file syscalls (strace-verified):
     // a userspace spin. eu-stack (ptrace unwind, no signals -- SIGQUIT dumps
@@ -2009,6 +2062,10 @@ pub fn run_fgo_test(
         }
     }
 
+    if s.serial_diag_sent {
+    } else {
+        s.steps.push("skipping pc-dump: no guest serial shell (diag never sent)".to_string());
+    }
     // --- Stall snapshot (non-invasive, root serial) -------------------------
     // SIGQUIT thread dumps are NOT usable here — ART suspends threads to
     // walk stacks and the translated UnityMain thread SIGSEGVs under
@@ -2068,6 +2125,10 @@ pub fn run_fgo_test(
         }
     }
 
+    if s.serial_diag_sent {
+    } else {
+        s.steps.push("skipping stall snapshot: no guest serial shell (diag never sent)".to_string());
+    }
     // --- Network syscall trace (strace, 30 s) -------------------------------
     // Decisive stall diagnostic: shows exactly which sockets the game pumps
     // (connect/poll/recv/send patterns) while UnityMain burns CPU. Uses a
@@ -2142,6 +2203,9 @@ pub fn run_fgo_test(
         }
     }
 
+    } else {
+        s.steps.push("skipping strace: no guest serial shell (diag never sent)".to_string());
+    }
     // --- Drive input toward Tier B/C ---------------------------------------
     // The opening disclaimer screen is static (identical frames 12s-45s):
     // it advances on tap. Dismiss the immersive-mode confirmation toast,
@@ -2221,6 +2285,7 @@ pub fn run_fgo_test(
         s.wait_seconds(Duration::from_secs(*wait));
         let sd = s.screendump(&screendump_dir.join(format!("fgo-drive-{}.png", i + 1)));
         s.steps.push(format!("screendump@drive{}: {sd}", i + 1));
+        s.steps.push(capture_smaps(&s, screendump_dir, &format!("drive{}", i + 1)));
     }
     if let Some(df) = s.adb_shell("df -h /data; du -sh /data/data/com.aniplex.fategrandorder 2>/dev/null", Duration::from_secs(20)) {
         s.steps.push(format!(
@@ -2238,6 +2303,7 @@ pub fn run_fgo_test(
         s.wait_seconds(Duration::from_secs(5));
         let sd = s.screendump(&screendump_dir.join(format!("fgo-late-{i}.png")));
         s.steps.push(format!("screendump@late{i}: {sd}"));
+        s.steps.push(capture_smaps(&s, screendump_dir, &format!("late{i}")));
     }
     if let Some(out) = s.adb_shell(
         "du -sh /data/data/com.aniplex.fategrandorder /data/media/0/Android/data/com.aniplex.fategrandorder 2>/dev/null; ls /data/data/com.aniplex.fategrandorder/files 2>/dev/null | head; ls /storage/emulated/0/Android/data/com.aniplex.fategrandorder/files 2>/dev/null | head -20",
@@ -2249,6 +2315,7 @@ pub fn run_fgo_test(
         ));
     }
 
+    if s.serial_diag_sent {
     // Second stall snapshot (late): compare UnityMain state/CPU growth and
     // socket states against the first snapshot (spin vs park discrimination).
     s.suppress_diag_resend = true;
@@ -2273,6 +2340,9 @@ pub fn run_fgo_test(
         }
     }
 
+    } else {
+        s.steps.push("skipping stall snapshot2: no guest serial shell (diag never sent)".to_string());
+    }
     // Re-query focus after driving (the 20 s value may be stale).
     let focus = s
         .adb_shell(

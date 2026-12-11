@@ -32,7 +32,9 @@ USAGE:
                              (QMP screendump captured either way).
                              Defaults: images/android-x86/{kernel,initrd.img},
                              images/android-x86_64-9.0-r2.iso (prepare with
-                             `python scripts/prepare-android.py`)
+                             `python scripts/prepare-android.py`).
+                             `--guest bliss` boots BlissOS 15 (prepare with
+                             `python scripts/prepare-bliss.py`)
   zero-sail fgo-test [--apk-dir DIR] [--timeout SECS] [--screendump-dir DIR]
                              [--kernel P] [--initrd P] [--cdrom P] [--disk P]
                              [--serial-log P] [--serial-port N] [--append S]
@@ -42,7 +44,9 @@ USAGE:
                              splits in DIR (extracted from the user's .xapk)
                              with adb install-multiple, launch FGO, capture
                              screendumps + logcat, classify the tier.
-                             Default apk-dir: images/fgo/armeabi_v7a
+                             Default apk-dir: images/fgo/armeabi_v7a.
+                             `--guest bliss` uses the BlissOS 15 profile
+                             (separate data disk; in-system ARM bridge)
   zero-sail help               This text
 
 With no subcommand, `probe` runs.
@@ -96,6 +100,51 @@ fn parse_config_args(args: &[String], mut cfg: QemuConfig) -> QemuConfig {
         i += 1;
     }
     cfg
+}
+
+/// Android guest profile selected by `--guest <name>` (default android-x86).
+/// Bliss: same direct-kernel boot layout; in-system ARM bridge (no Houdini
+/// sideload needed); software-rendering profile (nomodeset/HWACCEL=0) since
+/// the default HWC wants a real GPU. Prep: `python scripts/prepare-bliss.py`.
+struct GuestProfile {
+    kernel: PathBuf,
+    initrd: PathBuf,
+    cdrom: PathBuf,
+    disk: PathBuf,
+    append_extra: &'static str,
+}
+
+fn guest_profile(args: &[String]) -> GuestProfile {
+    let mut name = "android-x86";
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "--guest" {
+            if let Some(v) = args.get(i + 1) {
+                name = match v.as_str() {
+                    "bliss" => "bliss",
+                    _ => "android-x86",
+                };
+            }
+            break;
+        }
+        i += 1;
+    }
+    match name {
+        "bliss" => GuestProfile {
+            kernel: PathBuf::from("images/bliss/kernel"),
+            initrd: PathBuf::from("images/bliss/initrd.img"),
+            cdrom: PathBuf::from("images/bliss-v15.9.2.iso"),
+            disk: PathBuf::from("images/bliss-data.qcow2"),
+            append_extra: " nomodeset HWACCEL=0",
+        },
+        _ => GuestProfile {
+            kernel: PathBuf::from("images/android-x86/kernel"),
+            initrd: PathBuf::from("images/android-x86/initrd.img"),
+            cdrom: PathBuf::from("images/android-x86_64-9.0-r2.iso"),
+            disk: PathBuf::from("images/android-data.qcow2"),
+            append_extra: "",
+        },
+    }
 }
 
 fn main() -> ExitCode {
@@ -237,6 +286,7 @@ fn main() -> ExitCode {
             }
         }
         "boot-android" => {
+            let prof = guest_profile(&args);
             let mut cfg = QemuConfig {
                 accel: probe::run().recommended_accel,
                 memory_mb: 4096,
@@ -247,15 +297,16 @@ fn main() -> ExitCode {
                 // once the guest uses XSAVE/AVX. qemu64 (no XSAVE exposure)
                 // boots Android-x86 cleanly. Override with --cpu if desired.
                 cpu: Some("qemu64".to_string()),
-                kernel: Some(PathBuf::from("images/android-x86/kernel")),
-                initrd: Some(PathBuf::from("images/android-x86/initrd.img")),
-                append: Some(
-                    "root=/dev/ram0 console=ttyS0,115200 loglevel=7 SETUPWIZARD=0 DATA=/dev/sda1".to_string(),
-                ),
+                kernel: Some(prof.kernel.clone()),
+                initrd: Some(prof.initrd.clone()),
+                append: Some(format!(
+                    "root=/dev/ram0 console=ttyS0,115200 loglevel=7 SETUPWIZARD=0 DATA=/dev/sda1{}",
+                    prof.append_extra
+                )),
                 serial_log: Some(PathBuf::from("images/android-boot.log")),
                 serial_socket_port: Some(7777),
-                cdrom: Some(PathBuf::from("images/android-x86_64-9.0-r2.iso")),
-                disk: Some(PathBuf::from("images/android-data.qcow2")),
+                cdrom: Some(prof.cdrom.clone()),
+                disk: Some(prof.disk.clone()),
                 adb_hostfwd_port: Some(5555),
                 net_device: Some("virtio-net-pci".to_string()),
                 // Guest audio output: without a sound device the Android
@@ -357,6 +408,7 @@ fn main() -> ExitCode {
             }
         }
         "fgo-test" => {
+            let prof = guest_profile(&args);
             let mut cfg = QemuConfig {
                 accel: probe::run().recommended_accel,
                 memory_mb: 8192,
@@ -364,15 +416,16 @@ fn main() -> ExitCode {
                 machine: Some("q35".to_string()),
                 // qemu64: host/max trip the WHPX XSAVE bug (see boot-android).
                 cpu: Some("qemu64".to_string()),
-                kernel: Some(PathBuf::from("images/android-x86/kernel")),
-                initrd: Some(PathBuf::from("images/android-x86/initrd.img")),
-                append: Some(
-                    "root=/dev/ram0 console=ttyS0,115200 loglevel=7 SETUPWIZARD=0 DATA=/dev/sda1".to_string(),
-                ),
+                kernel: Some(prof.kernel.clone()),
+                initrd: Some(prof.initrd.clone()),
+                append: Some(format!(
+                    "root=/dev/ram0 console=ttyS0,115200 loglevel=7 SETUPWIZARD=0 DATA=/dev/sda1{}",
+                    prof.append_extra
+                )),
                 serial_log: Some(PathBuf::from("images/android-boot.log")),
                 serial_socket_port: Some(7777),
-                cdrom: Some(PathBuf::from("images/android-x86_64-9.0-r2.iso")),
-                disk: Some(PathBuf::from("images/android-data.qcow2")),
+                cdrom: Some(prof.cdrom.clone()),
+                disk: Some(prof.disk.clone()),
                 adb_hostfwd_port: Some(5555),
                 net_device: Some("virtio-net-pci".to_string()),
                 // Guest audio output: without a sound device the Android

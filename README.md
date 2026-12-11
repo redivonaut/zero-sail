@@ -87,9 +87,10 @@ macOS (`hvf`) later. Not a finished product; see the tiers below.
       download (Tier C)** — then deterministically crashes during title
       loading in the graphics thread (`malloc(16777240) failed` →
       `std::bad_alloc`, or a null deref in libhoudini), independent of guest
-      RAM (6/8/10 GiB): consistent with 32-bit VA exhaustion in the
-      translated process (2.2 GiB mapped already at the Android-x86 stall
-      point). The arm64 bundle on Bliss installs but crashes instantly
+      RAM (6/8/10 GiB): 32-bit VA exhaustion in the translated process —
+      confirmed via adb-root `/proc` capture at the crash window
+      (VmSize 3.65 GiB of the 4 GiB VA space, RSS 2.0 GiB; 2.2 GiB mapped
+      already at the Android-x86 stall point). The arm64 bundle on Bliss installs but crashes instantly
       (SIGSEGV at 0xdead0000 in UnityMain), so ARM64 translation there is
       not viable for this title yet. Login (Tier D) was not reached; note
       Play Integrity token requests already fail in-guest.
@@ -117,14 +118,10 @@ cargo run -- fgo-test         # Phase 4: install splits from images/fgo/armeabi_
                               # (--rounds N shortens late observation; default 8)
 python scripts/prepare-strace-guest.py  # fetch in-guest strace tools (+ build
                               # tools/pcdump per that script's docstring)
-# Bliss A/B guest (manual prep; ISO is gitignored):
-#   download Bliss-v15.9.2-x86_64-OFFICIAL-gapps-20241012.iso (SourceForge,
-#   blissos-x86 project) into images/, then:
-#   tar -xf images/bliss-v15.9.2.iso -C images/bliss kernel initrd.img
-#   cargo run -- fgo-test --rounds 6 --kernel images/bliss/kernel \
-#     --initrd images/bliss/initrd.img --cdrom images/bliss-v15.9.2.iso \
-#     --disk images/bliss-data.qcow2 \
-#     --append "root=/dev/ram0 console=ttyS0,115200 loglevel=7 SETUPWIZARD=0 DATA=/dev/sda1 nomodeset HWACCEL=0"
+# Bliss A/B guest (profile built in; prep downloads+verifies+extracts):
+python scripts/prepare-bliss.py   # Bliss 15.9.2 ISO + kernel/initrd into images/
+cargo run -- boot-android --guest bliss
+cargo run -- fgo-test --guest bliss --rounds 6
 cargo test                    # unit tests (accel selection, QEMU args)
 ```
 
