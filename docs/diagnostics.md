@@ -362,6 +362,23 @@ supervisor QMP operations, so prefer `--interval 0.5` during long
 supervisor runs and run bursts between supervisor operations when
 you need undisturbed timings.
 
+With `--integrate`, the overlay instead aligns a transparent,
+click-through graph panel exactly to the QEMU window (tracking it
+as it moves/resizes) and also writes the live FPS~ into the QEMU
+window title (restored on close; Esc closes the panel):
+
+```bash
+python scripts/fps-overlay.py --integrate --interval 0.5
+```
+
+The panel shows the big sampled-FPS number, status/samples,
+distinct/sampling/dump analytics, and a frame-change history
+graph with the sampling-cap line. It is a host window matched to
+QEMU’s rect — clicks and title-bar drags pass through to QEMU —
+not pixels drawn into the guest framebuffer. Add `--hide-console`
+(Windows) to hide the process console window, or launch with
+`pythonw` instead of `python`.
+
 ### What to expect
 
 Set expectations from the stack, not from the number: Bliss 16's

@@ -226,6 +226,177 @@ def run_console(args, stats_queue, stop):
     return 0
 
 
+def _process_image_name(pid):
+    """Full executable path for a pid (Windows only, best effort)."""
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED
+        if not handle:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = ctypes.c_ulong(1024)
+            if kernel32.QueryFullProcessImageNameW(
+                handle, 0, buf, ctypes.byref(size)
+            ):
+                return buf.value
+            return ""
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return ""
+
+
+def _window_title(hwnd):
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        length = user32.GetWindowTextLengthW(hwnd)
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buf, length + 1)
+        return buf.value
+    except Exception:
+        return ""
+
+
+def _window_rect(hwnd):
+    """(left, top, right, bottom) for hwnd, or None (Windows only)."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        rect = wintypes.RECT()
+        if ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return (rect.left, rect.top, rect.right, rect.bottom)
+        return None
+    except Exception:
+        return None
+
+
+def find_qemu_window():
+    """Handle of the visible QEMU SDL window, or None (Windows only)."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+    except Exception:
+        return None
+    user32 = ctypes.windll.user32
+    found = []
+    proc_type = ctypes.WINFUNCTYPE(
+        wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
+    )
+
+    def callback(hwnd, _lparam):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        rect = _window_rect(hwnd)
+        if not rect or rect[2] - rect[0] < 300 or rect[3] - rect[1] < 200:
+            return True
+        pid = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        image = _process_image_name(pid.value).lower()
+        if "qemu-system" in image or "qemu" in _window_title(hwnd).lower():
+            found.append(hwnd)
+        return True
+
+    user32.EnumWindows(proc_type(callback), 0)
+    return found[0] if found else None
+
+
+def _child_windows(hwnd):
+    """All descendant window handles of hwnd (Windows only)."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        found = []
+        proc_type = ctypes.WINFUNCTYPE(
+            wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
+        )
+
+        def callback(child, _lparam):
+            found.append(child)
+            return True
+
+        ctypes.windll.user32.EnumChildWindows(hwnd, proc_type(callback), 0)
+        return found
+    except Exception:
+        return []
+
+
+def set_click_through(hwnd, apply_colour_key=True):
+    """Add WS_EX_TRANSPARENT to a window (Windows).
+
+    For the top-level Tk window, ``-transparentcolor`` already puts
+    it in layered mode with a colour key; externally flipping the
+    style bits resets those attributes, so reapply the colour key
+    (#ff00ff, COLORREF 0x00FF00FF) afterwards or the panel
+    disappears. Child windows (the canvas) only get the
+    WS_EX_TRANSPARENT bit — layered styling them would break Tk
+    drawing — but without it the canvas eats every mouse click
+    over the QEMU window (title-bar drags included).
+    """
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        user32.GetWindowLongPtrW.restype = ctypes.c_ssize_t
+        user32.GetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        user32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
+        user32.SetWindowLongPtrW.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_ssize_t,
+        ]
+        ex = user32.GetWindowLongPtrW(hwnd, -20)  # GWL_EXSTYLE
+        if apply_colour_key:
+            user32.SetWindowLongPtrW(
+                hwnd, -20, ex | 0x80000 | 0x20  # LAYERED | TRANSPARENT
+            )
+            user32.SetWindowPos.restype = ctypes.c_bool
+            user32.SetWindowPos.argtypes = [
+                ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int,
+                ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint,
+            ]
+            # SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED
+            user32.SetWindowPos(
+                hwnd, None, 0, 0, 0, 0,
+                0x0001 | 0x0002 | 0x0010 | 0x0020,
+            )
+            # LWA_COLORKEY with #ff00ff as COLORREF (0x00BBGGRR).
+            user32.SetLayeredWindowAttributes(
+                hwnd, 0x00FF00FF, 0, 0x00000001
+            )
+        else:
+            user32.SetWindowLongPtrW(hwnd, -20, ex | 0x20)  # TRANSPARENT
+    except Exception:
+        pass
+
+
+def _hide_console_window():
+    """Hide this process's console window (Windows, best effort)."""
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        user32 = ctypes.windll.user32
+        hwnd = kernel32.GetConsoleWindow()
+        if hwnd:
+            user32.ShowWindow(hwnd, 0)  # SW_HIDE
+    except Exception:
+        pass
+
+
+def set_window_title(hwnd, title):
+    try:
+        import ctypes
+
+        ctypes.windll.user32.SetWindowTextW(hwnd, title)
+    except Exception:
+        pass
+
+
 def run_gui(args, stats_queue, stop):
     try:
         import tkinter as tk
@@ -315,6 +486,224 @@ def run_gui(args, stats_queue, stop):
     return 0
 
 
+def run_integrated(args, stats_queue, stop):
+    """Transparent click-through graph panel aligned to the QEMU window.
+
+    The overlay window covers exactly the QEMU window rect (tracked
+    continuously), with a magenta colour-key so only the drawn panel
+    is visible, and WS_EX_TRANSPARENT so mouse input passes through
+    to QEMU/SDL underneath. Esc (or Ctrl-C in the terminal) closes
+    it; closing restores the QEMU window title, which is also updated
+    with the live FPS~ value while running.
+    """
+    try:
+        import tkinter as tk
+    except ImportError:
+        print(
+            "error: tkinter unavailable; rerun with --no-window",
+            file=sys.stderr,
+        )
+        return 1
+    colour_key = "#ff00ff"
+    root = tk.Tk()
+    root.title("Zero Sail FPS (integrated)")
+    root.configure(bg=colour_key)
+    root.overrideredirect(True)
+    try:
+        root.attributes("-topmost", True)
+        root.attributes("-transparentcolor", colour_key)
+    except tk.TclError:
+        pass
+    canvas = tk.Canvas(root, bg=colour_key, highlightthickness=0)
+    canvas.pack(fill="both", expand=True)
+    root.geometry("800x600+100+100")
+
+    state = {
+        "hwnd": None, "title0": None, "rect": None, "latest": None,
+        "history": [], "last_frames": -1, "closed": False,
+    }
+
+    def apply_click_through():
+        tops = []
+        for target in (root.winfo_id(), root.wm_frame()):
+            try:
+                # wm_frame() returns a hex string like "0x10094e".
+                handle = int(str(target), 0)
+            except Exception:
+                continue
+            if handle not in tops:
+                tops.append(handle)
+        children = []
+        for top in tops:
+            set_click_through(top, apply_colour_key=True)
+            for child in _child_windows(top):
+                if child not in children and child not in tops:
+                    children.append(child)
+        for child in children:
+            set_click_through(child, apply_colour_key=False)
+
+    def restore_title():
+        if state["hwnd"] and state["title0"]:
+            set_window_title(state["hwnd"], state["title0"])
+
+    def close():
+        if state["closed"]:
+            return
+        state["closed"] = True
+        restore_title()
+        stop.set()
+        root.destroy()
+
+    root.bind("<Escape>", lambda _event: close())
+
+    def draw(width, height, stats):
+        canvas.delete("all")
+        x0, y0 = 12, 38
+        x1 = min(x0 + 384, width - 10)
+        y1 = min(y0 + 196, height - 10)
+        if x1 <= x0 or y1 <= y0:
+            return
+        canvas.create_rectangle(
+            x0, y0, x1, y1, fill="#0d120d", outline="#9dff57", width=2
+        )
+        if stats is None:
+            canvas.create_text(
+                x0 + 14, y0 + 34, anchor="w", fill="#9dff57",
+                font=("Consolas", 24, "bold"),
+                text="waiting for samples…",
+            )
+            return
+        if "error" in stats:
+            canvas.create_text(
+                x0 + 14, y0 + 34, anchor="w", fill="#ff6b6b",
+                font=("Consolas", 22, "bold"), text="QMP error",
+            )
+            canvas.create_text(
+                x0 + 14, y0 + 66, anchor="w", fill="#e8f5e9",
+                font=("Consolas", 9, "bold"),
+                text=str(stats["error"])[:70],
+            )
+            return
+        cap = 1.0 / args.interval if args.interval > 0 else 0.0
+        big_text = (
+            f"{stats['changed_rate']:.1f} FPS~"
+            if stats["ready"] else "--.- FPS~"
+        )
+        canvas.create_text(
+            x0 + 14, y0 + 36, anchor="w", fill="#9dff57",
+            font=("Consolas", 30, "bold"), text=big_text,
+        )
+        canvas.create_text(
+            x1 - 12, y0 + 18, anchor="e", fill="#ffd757",
+            font=("Consolas", 9, "bold"),
+            text=f"{stats['status']} · {stats['samples']} samples",
+        )
+        lines = format_stats_multiline(stats, args.interval).splitlines()
+        canvas.create_text(
+            x0 + 14, y0 + 66, anchor="nw", fill="#e8f5e9",
+            font=("Consolas", 9), justify="left",
+            text="\n".join(lines[1:]),
+        )
+        if stats["saturated"]:
+            canvas.create_text(
+                x0 + 14, y0 + 118, anchor="w", fill="#ffd757",
+                font=("Consolas", 9, "bold"), text="SAMPLING-LIMITED",
+            )
+        gy0, gy1 = y1 - 46, y1 - 10
+        gx0, gx1 = x0 + 14, x1 - 14
+        canvas.create_text(
+            gx0, gy0 - 5, anchor="w", fill="#9db8a0",
+            font=("Consolas", 8),
+            text=f"frame-change history (cap {cap:.1f}/s)",
+        )
+        canvas.create_rectangle(
+            gx0, gy0, gx1, gy1, outline="#355e3b", width=1
+        )
+        history = state["history"]
+        if len(history) > 1:
+            max_value = max(max(history) * 1.25, cap, 1.0)
+            if cap < max_value:
+                cap_y = gy1 - (cap / max_value) * (gy1 - gy0)
+                canvas.create_line(
+                    gx0, cap_y, gx1, cap_y, fill="#56765e",
+                    width=1, dash=(3, 3),
+                )
+            span = 119
+            points = []
+            for index, value in enumerate(history):
+                px = gx1 - (len(history) - 1 - index) * (gx1 - gx0) / span
+                py = gy1 - (value / max_value) * (gy1 - gy0)
+                points += [px, py]
+            canvas.create_line(points, fill="#ffd757", width=2)
+
+    def track():
+        hwnd = state["hwnd"]
+        rect = _window_rect(hwnd) if hwnd else None
+        if rect is None or rect[2] - rect[0] < 300:
+            hwnd = find_qemu_window()
+            state["hwnd"] = hwnd
+            if hwnd and state["title0"] is None:
+                found_title = _window_title(hwnd)
+                # A previous force-killed overlay may have left its
+                # FPS title behind; the pristine title is just QEMU.
+                state["title0"] = (
+                    "QEMU" if "FPS~" in found_title else found_title
+                )
+            rect = _window_rect(hwnd) if hwnd else None
+        if rect and rect != state["rect"]:
+            state["rect"] = rect
+            width = rect[2] - rect[0]
+            height = rect[3] - rect[1]
+            root.geometry(f"{width}x{height}+{rect[0]}+{rect[1]}")
+            apply_click_through()
+        return rect
+
+    def poll():
+        latest = None
+        try:
+            while True:
+                latest = stats_queue.get_nowait()
+        except queue.Empty:
+            pass
+        if latest is not None:
+            state["latest"] = latest
+            if "error" not in latest:
+                frames_total = latest.get("frames_total", -1)
+                if frames_total != state["last_frames"]:
+                    state["last_frames"] = frames_total
+                    state["history"].append(
+                        latest["changed_rate"] if latest["ready"] else 0.0
+                    )
+                    state["history"] = state["history"][-120:]
+                    if state["hwnd"] and latest["ready"]:
+                        set_window_title(
+                            state["hwnd"],
+                            f"QEMU — FPS~{latest['changed_rate']:.1f} "
+                            "(sampled, Zero Sail)",
+                        )
+        rect = track()
+        if rect:
+            width, height = rect[2] - rect[0], rect[3] - rect[1]
+        else:
+            width, height = 420, 320
+        draw(width, height, state["latest"])
+        if not state["closed"]:
+            root.after(120, poll)
+
+    root.after(300, apply_click_through)
+    poll()
+    try:
+        root.mainloop()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if not state["closed"]:
+            state["closed"] = True
+            restore_title()
+            stop.set()
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=4444,
@@ -338,7 +727,14 @@ def main(argv=None):
                              "(default: top-right; drag it afterwards)")
     parser.add_argument("--alpha", type=float, default=1.0,
                         help="overlay window opacity, 0.05-1.0 "
-                             "(default: 1.0)")
+                             "(default: 1.0; separate-window mode only)")
+    parser.add_argument("--integrate", action="store_true",
+                        help="transparent click-through graph panel "
+                             "aligned to the QEMU window (also sets its "
+                             "title to the live FPS~; Esc closes)")
+    parser.add_argument("--hide-console", action="store_true",
+                        help="hide this process's console window "
+                             "(Windows; or launch with pythonw)")
     args = parser.parse_args(argv)
 
     if not 1 <= args.port <= 65535:
@@ -349,6 +745,8 @@ def main(argv=None):
         parser.error("--window-seconds must be finite and at least 2")
     if not math.isfinite(args.alpha) or not 0.05 <= args.alpha <= 1.0:
         parser.error("--alpha must be between 0.05 and 1.0")
+    if args.hide_console:
+        _hide_console_window()
 
     stats_queue = queue.Queue()
     stop = threading.Event()
@@ -356,6 +754,8 @@ def main(argv=None):
         target=worker, args=(args, stats_queue, stop), daemon=True
     )
     thread.start()
+    if args.integrate:
+        return run_integrated(args, stats_queue, stop)
     if args.no_window:
         return run_console(args, stats_queue, stop)
     return run_gui(args, stats_queue, stop)

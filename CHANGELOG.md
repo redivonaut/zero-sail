@@ -123,7 +123,10 @@ icon, installer, first-run UX) is planned but undecided; see
     PC/stack sampler. An external `scripts/fps-overlay.py` adds a
     live always-on-top sampled frame-change/FPS analytics overlay
     (distinct-hash rate, dump durations, QMP status) for watching a
-    running guest. See [docs/diagnostics.md](docs/diagnostics.md).
+    running guest, plus a transparent click-through `--integrate`
+    mode aligned to the QEMU window (live graph panel, QEMU-title
+    FPS~, optional hidden console). See
+    [docs/diagnostics.md](docs/diagnostics.md).
 
 ### Changed
 
