@@ -137,6 +137,49 @@ down. On Android-x86 only, the serial-gated diagnostics (PC sampler,
 stall snapshot, network strace) also run between launch and driving.
 Full evidence and outcomes: [README Phase 4](../README.md#phase-4-results-so-far).
 
+```mermaid
+flowchart TD
+    A["CLI subcommand: boot-android or fgo-test"] --> B["main builds QemuConfig<br/>accel from the probe recommendation unless --accel overrides it"]
+    B --> C["AndroidSession::spawn<br/>validate kernel, initrd and CD-ROM exist<br/>ensure the 16G qcow2 data disk exists"]
+    C --> D{"Loadvm tag configured?"}
+    D -- "yes" --> E["Fail fast unless qemu-img snapshot -l<br/>lists the tag on the data disk"]
+    D -- "no" --> F["Data-disk format check"]
+    E --> F
+    F --> G{"DATA= append and disk_needs_format?"}
+    G -- "yes" --> H["format_data_disk boots the Alpine formatter<br/>ext superblock checked at sector 2050"]
+    G -- "no" --> I["Reuse the disk without formatting<br/>already formatted, no DATA= append, or a read failure"]
+    H --> J["spawn_qemu with QemuConfig::build_args<br/>-accel, -m and -smp, plus -cpu and -M when set<br/>-drive with format=qcow2, -loadvm only when set"]
+    I --> J
+    J --> K["AndroidSession::wait_boot_completed<br/>pump serial and poll adb getprop sys.boot_completed<br/>first attempt about 15 s after start, then every 10 s"]
+    K --> L{"Root serial prompt seen?"}
+    L -- "yes, Android-x86 only" --> M["Type the SERIAL_DIAG_COMMANDS batch<br/>rename the NIC to eth0, static 10.0.2.15, DNS, adbd on TCP 5555"]
+    L -- "no" --> N["Skip the serial diag batch"]
+    M --> O{"Boot completed equals 1?"}
+    N --> O
+    O -- "no" --> P["Capture screendump evidence where the run path provides it<br/>Shutdown ladder: grace, system_powerdown, QMP quit, kill"]
+    O -- "yes" --> Q{"Subcommand?"}
+    Q -- "boot-android" --> R["Optional snapshot-after-boot after the 20 s settle<br/>QMP screendump and /data mount check"]
+    R --> R2["Optional snapshot-before-shutdown savevm"]
+    R2 --> S1["Shutdown ladder<br/>system_powerdown, then QMP quit, then kill"]
+    S1 --> T1["boot-android PASS only when boot_completed is 1"]
+    Q -- "fgo-test" --> U["Dismiss keyguard including a swipe-up<br/>best-effort adb root, then reconnect"]
+    U --> V["Optional snapshot-after-boot<br/>after boot and adb root, before install"]
+    V --> W{"Skip-install set?"}
+    W -- "no" --> X["push_houdini_if_present and guest-audio checks<br/>adb install-multiple -r with one reconnect retry<br/>pm path verify, native-bridge poll, logcat clear, immersive seed"]
+    X --> Y["Unlock keyguard again, then launch via monkey"]
+    W -- "yes, resume restored snapshot" --> Z["Skip install, Houdini push, logcat clear and monkey launch<br/>pm path still verifies the package is present<br/>shepherd the restored running app instead"]
+    Y --> AA["Timed screendumps and smaps capture<br/>serial-gated diagnostics on Android-x86 only"]
+    Z --> AA
+    AA --> AB["Drive taps, then late observation rounds<br/>screendumps and smaps during driving and late rounds"]
+    AB --> AC["Capture logcat and a tombstone if present<br/>classify from foreground activity and logcat signatures"]
+    AC --> AD["Optional snapshot-before-shutdown savevm"]
+    AD --> S2["Shutdown ladder<br/>system_powerdown, then QMP quit, then kill"]
+```
+
+The flow above follows `AndroidSession::spawn` and `wait_boot_completed` in
+`supervisor.rs`: serial diagnostics run only when the guest root prompt
+appears, and the `fgo-test` branch alone drives taps and late rounds after launch.
+
 ## Persistent `DATA=` disk and the formatter
 
 Android guests boot with `DATA=/dev/sda1` on the kernel append line
@@ -164,6 +207,32 @@ Internal qcow2 `savevm` snapshots on the data disk, captured via the
 HMP-over-QMP path and restored with `-loadvm`. Mechanics, the
 tag-tuple rule, and the measured numbers are in
 [snapshots.md](snapshots.md).
+
+```mermaid
+flowchart TD
+    A["Capture run: cold boot<br/>encode accel, cpu, smp, memory and machine in the tag"] --> B["sys.boot_completed equals 1<br/>with the 20 s settle before capture"]
+    B --> C{"Snapshot-after-boot set?"}
+    C -- "yes" --> D["savevm the tag via HMP over QMP<br/>RAM, device and disk state on the data qcow2"]
+    C -- "no" --> E["Continue without an after-boot snapshot"]
+    D --> F["Live guest continues<br/>disk writes after capture: installs and downloads"]
+    E --> F
+    F --> G{"Snapshot-before-shutdown set?"}
+    G -- "yes" --> H["savevm the tag just before shutdown<br/>end-of-run checkpoint with no settle wait"]
+    G -- "no" --> I["Shutdown ladder"]
+    H --> I
+    I --> J["Later restore run<br/>same accel, cpu, smp, memory and machine tuple required"]
+    J --> K{"Tag listed by qemu-img snapshot -l?"}
+    K -- "no" --> L["Fail fast in AndroidSession::spawn<br/>before any QEMU spawn"]
+    K -- "yes" --> M["QEMU -loadvm restores the tag<br/>RAM and disk revert to the snapshot point"]
+    M --> N["Work after the snapshot point is discarded<br/>an after-boot restore saves boot time, not game progress"]
+    N --> O{"Skip-install resume of a mid-download checkpoint?"}
+    O -- "yes" --> P["Skip install, Houdini push and wait, logcat clear and monkey launch<br/>pm path still verifies the package<br/>drive and late phases shepherd the restored app"]
+    O -- "no" --> Q["Proceed with the normal run path<br/>for example reinstall after an after-boot restore"]
+```
+
+This lifecycle is the supervisor-side view from `save_snapshot` and the
+`--loadvm` spawn check in `supervisor.rs`; see [snapshots.md](snapshots.md)
+for capture mechanics, tag discipline, and measured restore numbers.
 
 ## Where outputs land
 
