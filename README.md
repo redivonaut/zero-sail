@@ -1,9 +1,40 @@
 # Zero Sail (zero-sail) — research prototype
 
-A Rust supervisor/launcher exploring how far the Fate/Grand Order Android APK
-gets under a general-purpose emulator on PC — and exactly where/why it blocks.
-Windows-first (QEMU `whpx` accelerator), portable to Linux (`kvm`) and
-macOS (`hvf`) later. Not a finished product; see the rank scale below.
+A Rust supervisor/launcher exploring how far the Fate/Grand Order (FGO)
+Android APK gets under a general-purpose emulator on PC — and exactly
+where/why it blocks. Windows-first (QEMU `whpx` accelerator — Windows
+Hypervisor Platform), portable to Linux (`kvm`) and macOS (`hvf`) later.
+Not a finished product; see the rank scale below.
+
+## TL;DR
+
+- **What it is:** a Rust launcher/supervisor that runs Android guests in
+  QEMU and records, precisely, how far the FGO APK gets — and where/why it
+  stops. A research prototype, not a product.
+- **Headline result:** Android boots to **Rank S** on all guests tried, and
+  FGO **launches (Rank A)**. On Bliss 15 (ARM32) the 1.37 GB download
+  completes — **Rank C+** — then the game crashes loading the title screen
+  (Rank B− attempted: title loading reached, title never rendered).
+- **Still in progress:** on Bliss 16 (arm64) under TCG (software emulation,
+  slow), FGO is downloading toward Rank C; title/login classification is
+  still under way. **No guest has reached Rank B (title rendered) or
+  Rank D (login) yet.**
+- **How to try it:** see [Usage](#usage) below. You supply your own FGO
+  splits and Android images — nothing proprietary is bundled or downloaded.
+
+### Quick glossary
+
+- **WHPX** — Windows Hypervisor Platform, QEMU's hardware accelerator on
+  Windows (fast; uses real CPU virtualization).
+- **TCG** — QEMU's software CPU emulation (Tiny Code Generator): works
+  without hardware virtualization, but much slower.
+- **VA** — virtual address space, the memory a process can address;
+  32-bit processes cap at 4 GiB (central to the Bliss 15 crash below).
+- **Houdini / `ndk_translation`** — ARM-to-x86 translation layers inside
+  some Android guests that let ARM apps run (Houdini on Android-x86 and
+  Bliss 15; `ndk_translation` on Bliss 16).
+- **smaps / RSS** — `/proc/<pid>/smaps` reports a process's memory
+  mappings; RSS (resident set size) is the RAM actually held for it.
 
 ## Status
 
@@ -48,83 +79,87 @@ as Rank D.
 
 ### Blockers fixed along the way
 
-1. **Houdini 9 (Android-x86 9 only).** The ISO ships a 0-byte
-   `/system/lib/libhoudini.so` placeholder and `enable_nativebridge` only
-   loops mounting `houdini9_y.sfs` from `/data/media/0/arm/`. The harness
-   fetches that sfs (`scripts/prepare-android.py`, still-live
-   `dl.android-x86.org` endpoint), pushes it into the guest, and Houdini 9
-   loads (`Found /system/lib/libhoudini.so version 3`).
+1. **Houdini 9 (Android-x86 9 only).** Its ISO ships a 0-byte
+   `/system/lib/libhoudini.so` placeholder, and `enable_nativebridge`
+   only mounts `houdini9_y.sfs` from `/data/media/0/arm/`. The harness
+   fetches that sfs (`scripts/prepare-android.py`, from the still-live
+   `dl.android-x86.org` endpoint) and pushes it into the guest; Houdini 9
+   then loads (`Found /system/lib/libhoudini.so version 3`).
 2. **Audio.** With no guest sound device,
-   `AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE` is null and FGO's CRIWARE
+   `AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE` is null, and FGO's CRIWARE
    init crashes (`Integer.parseInt(null)` → ART abort, ~7 s after launch).
-   Attaching a silent-backend `intel-hda`/`hda-duplex` (default for Android
-   boots; `--audio-device` overrides) fixes it.
+   Attaching a silent-backend `intel-hda`/`hda-duplex` (the default for
+   Android boots; `--audio-device` overrides) fixes it.
 3. **Immersive-mode cling.** `ImmersiveModeConfirmation` (system_server)
-   steals focus all run. Suppression: `settings put secure
-   immersive_mode_confirmations confirmed` (literal string) plus
-   `policy_control immersive.preconfirms=…`, seeded before launch; reactive
-   GOT IT tap targets the glyph centre ~(617,202) @1024×768. BACK is a
-   designed no-op on that window. (This guest also has no ARM64 bridge —
-   `abilist64=x86_64` only — so the arm64 bundle fails `NO_MATCHING_ABIS`
-   there, as expected.)
+   keeps stealing focus for the whole run. Suppression, seeded before
+   launch: `settings put secure immersive_mode_confirmations confirmed`
+   (literal string) plus `policy_control immersive.preconfirms=…`; if
+   needed, a reactive GOT IT tap targets the glyph centre ~(617,202)
+   @1024×768. BACK is a designed no-op on that window. (This guest also
+   has no ARM64 bridge — `abilist64=x86_64` only — so the arm64 bundle
+   fails `NO_MATCHING_ABIS` there, as expected.)
 
 ### Android-x86 9 — post-disclaimer stall
 
-Disclaimer → black screen at ~90 s, persists ≥12 min; taps reach the game
-but it never advances. Evidence (Houdini 9):
+Disclaimer → black screen at ~90 s, persisting ≥12 min. Taps reach the
+game, but it never advances. Evidence (Houdini 9):
 
 - All-thread strace (103 threads, 30 s), `/proc` snapshots, and the
   SEIZE-based PC/stack sampler in `tools/pcdump`.
-- UnityMain spins in a tight guest-code loop in Houdini's translation
-  cache (stack returns into libunity/IL2CPP) while Loading/CRI workers sit
-  futex-parked.
-- **Zero** network syscalls and zero file reads in the stall window.
-  Guest DNS/connect/TLS to `game.fate-go.jp`/`data.fate-go.jp` works from
-  the shell; the game's own sockets connect, then are abandoned.
+- UnityMain spins in a tight loop in Houdini's translation cache (stack
+  returns into libunity/IL2CPP) while Loading/CRI workers sit futex-parked.
+- **Zero** network syscalls and zero file reads during the stall.
+  DNS/connect/TLS to `game.fate-go.jp`/`data.fate-go.jp` works fine from the
+  guest shell; the game's own sockets connect, then are abandoned.
 - Conclusion: a local wait, most consistent with an async-load completion
-  (futex/atomic signal) lost under Houdini 9 vs Unity 6000.0.68f1 — a
+  signal (futex/atomic) lost under Houdini 9 vs Unity 6000.0.68f1 — a
   translator incompatibility, not a network problem. (Play Asset Delivery
-  was ruled unlikely: no asset-pack splits in the XAPK, no PlayCore classes.)
+  ruled unlikely: no asset-pack splits in the XAPK, no PlayCore classes.)
 
 ### Bliss 15 — download completes, title load crashes (ARM32)
 
-Houdini is in-system here, and the stall above disappears: disclaimer →
-data-update prompt → **1.37 GB download completes (Rank C+)** → deterministic
-crash while loading the title screen on the graphics thread (Rank B− attempted: title loading reached, crashed before the title rendered):
+Here Houdini ships in-system, and the stall above disappears:
+disclaimer → data-update prompt → **1.37 GB download completes
+(Rank C+)** → then a deterministic crash while loading the title screen
+on the graphics thread. (Rank B− attempted: title loading was reached,
+but the title never rendered.)
 
-- `malloc(16777240) failed` → `std::bad_alloc` (fallback signature: null
-  deref in `libhoudini.so`), independent of guest RAM (6/8/10 GiB).
-- adb-root `/proc` capture at the crash window confirms **32-bit VA
-  exhaustion**: VmSize 3.65 GiB of the 4 GiB VA space, RSS 2.0 GiB
+- `malloc(16777240) failed` → `std::bad_alloc` (the fallback signature is
+  a null deref in `libhoudini.so`), independent of guest RAM (6/8/10 GiB).
+- An adb-root `/proc` capture at the crash window confirms **32-bit VA
+  exhaustion**: VmSize 3.65 GiB of the 4 GiB VA space; RSS 2.0 GiB
   (2.2 GiB was already mapped at the Android-x86 stall point).
 
-The arm64 bundle here installs but crashes instantly (SIGSEGV
-`0xdead0000`, UnityMain).
+The arm64 bundle on this guest installs, then crashes instantly
+(SIGSEGV `0xdead0000` in UnityMain).
 
 ### Bliss 16 — ARM64 needs TCG on this host
 
 Bliss 16's bridge is `libndk_translation` (not Houdini). Under WHPX the
 arm64 bundle aborts in a Unity job worker:
 `CHECK failed: HostPlatform::kHasF16C`. Exposing
-`+f16c/+sse4.2/+avx/+xsave` via `-cpu` converts that to SIGILL at the F16C
-convert itself — VEX execution is broken under WHPX on this host (same
-XSAVE limitation as the Phase 2 `host`/`max` crashes).
+`+f16c/+sse4.2/+avx/+xsave` via `-cpu` only changes the failure to SIGILL
+at the F16C convert itself — VEX execution is broken under WHPX on this
+host (the same XSAVE limitation behind the Phase 2 `host`/`max` crashes).
 
 Under **TCG** (`--accel tcg --cpu max`) the same bundle runs cleanly:
-disclaimer → CONNECTING → cache-clear/data-update dialogs, no crashes,
-64-bit process at VmSize ~37 GiB — no VA wall. It is only slow
-(software emulation of an already-translated workload), so classification
-needs long runs (`--rounds` in the dozens; late-phase taps alternate
-centre / data-update START button so late dialogs still get tapped).
+disclaimer → CONNECTING → cache-clear/data-update dialogs, with no
+crashes. It is a 64-bit process at VmSize ~37 GiB, so there is no VA
+wall; the only problem is speed (software emulation of an
+already-translated workload). Classification therefore needs long runs
+(`--rounds` in the dozens; late-phase taps alternate centre / data-update
+START button so late dialogs still get tapped).
+
 To avoid paying the cold-boot cost every run, a booted guest can be
-snapshotted (`--snapshot-after-boot <tag>`, internal qcow2 `savevm`,
+snapshotted (`--snapshot-after-boot <tag>`; internal qcow2 `savevm`,
 5.81 GiB VM state) and restored with `--loadvm <tag>`: measured restore
-`waited 26s` to `boot_completed=1` vs ~3 min cold. Restore reverts the
-disk to the snapshot point, so post-snapshot installs/downloads are
-redone — the snapshot saves boot time, not game progress.
-`--snapshot-before-shutdown <tag>` checkpoints at the end of a run
-(e.g. post-download) for the same kind of restore. Keyguard unlock now
-also sends a swipe-up, which snapshot-restored Bliss 16 guests need.
+was `waited 26s` to `boot_completed=1`, vs ~3 min cold. Note restore
+reverts the disk to the snapshot point, so post-snapshot
+installs/downloads are redone — snapshots save boot time, not game
+progress. `--snapshot-before-shutdown <tag>` instead checkpoints at the
+end of a run (e.g. post-download) for the same kind of restore. Keyguard
+unlock now also sends a swipe-up, which snapshot-restored Bliss 16
+guests need.
 
 ### Attempted and discarded
 
@@ -134,16 +169,21 @@ also sends a swipe-up, which snapshot-restored Bliss 16 guests need.
 
 ### Diagnostics tooling
 
+<details>
+<summary>Tooling notes (click to expand)</summary>
+
 - `scripts/prepare-strace-guest.py` — Alpine strace/eu-stack + libs into
   `images/strace-guest/` (gitignored).
-- `tools/pcdump` — SEIZE-based PC/stack sampler (static musl). SIGQUIT
-  dumps crash under Houdini and per-TID `eu-stack` attach is EPERM in the
-  guest shell domain, hence this tool.
+- `tools/pcdump` — SEIZE-based PC/stack sampler (static musl). Needed
+  because SIGQUIT dumps crash under Houdini and per-TID `eu-stack` attach
+  is EPERM in the guest shell domain.
 - `fgo-test` automatically runs network strace + PC sampling + root
   `/proc` snapshots (incl. smaps at 45 s / drive / late points);
   `--rounds N` shortens the late-observation phase.
 - Serial-root diagnostics exist only on Android-x86 9 (Bliss has no
   console shell); the core install/launch/drive flow works on all guests.
+
+</details>
 
 ## Packaging (planned)
 
