@@ -47,6 +47,11 @@ macOS (`hvf`) later. Not a finished product; see the tiers below.
       (79.1% observed) on Bliss 16 under TCG; Tiers B/D not yet
       reached on any guest.** Details and evidence:
       [Phase 4 results](#phase-4-results-so-far) below.
+- [ ] **Phase 5 — packaging / first-run UX** (planned): a release
+      `zero-sail.exe` (`cargo build --release`, already verified) with a
+      first-run flow that checks prerequisites, prepares a guest image,
+      installs the user's own FGO splits, and snapshots a checkpoint
+      after the in-game download. See [Packaging (planned)](#packaging-planned).
 
 ## Phase 4 results so far
 
@@ -161,6 +166,43 @@ redone — the snapshot saves boot time, not game progress.
   `--rounds N` shortens the late-observation phase.
 - Serial-root diagnostics exist only on Android-x86 9 (Bliss has no
   console shell); the core install/launch/drive flow works on all guests.
+
+## Packaging (planned)
+
+Planned, not implemented. Goal: a double-clickable `zero-sail.exe` on
+Windows whose first run takes a user from a clean checkout to a
+bootable FGO guest, without bundling anyone else's game data.
+
+Intended first-run flow:
+
+- **Prerequisite checks** — QEMU (`qemu-system-x86_64`), `adb`
+  (platform-tools), and on Windows the `HypervisorPlatform` feature,
+  each with a pointer to install/enable it if missing (see
+  [Prerequisites](#prerequisites-phase-1) below for the checks that
+  already exist).
+- **Guest image preparation** — run the existing host-side prep
+  scripts (`scripts/prepare-android.py` / `prepare-bliss.py`)
+  automatically to download/verify/extract the chosen guest ISO into
+  `images/`, and create the persistent ext4 `DATA=` qcow2 disk.
+- **Your own FGO splits** — the user supplies their own FGO splits
+  (exact picker UX undecided: file picker, drag-and-drop, or both).
+  Splits are never bundled or downloaded by Zero Sail.
+- **Install + download, then checkpoint** — automated install and
+  the in-game 1.37 GB asset download from official servers, with
+  progress reporting, then a local checkpoint snapshot taken *after*
+  the download completes. That snapshot holds only data the user
+  downloaded on their own disk; it is explicitly not a shipped
+  preload — redistributing FGO data is out of scope and downloaded
+  assets are version-locked to the game build anyway.
+- **Later launches** — restore the checkpoint/persistent disk as the
+  fast path (cf. the existing `--snapshot-after-boot`/`--loadvm`
+  restore: 26 s waited vs ~3 min cold boot on Bliss 16/TCG), with a
+  cold boot as fallback if no valid checkpoint exists.
+
+Release build: `cargo build --release` already produces
+`zero-sail.exe` (~5 MB, tests 7/7). Still undecided/missing: app
+icon, installer (or portable zip), and whether the UX is a GUI shell
+or a console wizard driving the first-run steps above.
 
 ## Usage
 
