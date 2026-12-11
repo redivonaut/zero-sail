@@ -1014,6 +1014,9 @@ const SERIAL_DIAG_COMMANDS: &[&str] = &[
     "service list | grep -i ethernet",
     "pm list features | grep -i ethernet",
     "dumpsys ethernet",
+    // Other guests (Bliss) may name the NIC enp*; normalize to eth0 too.
+    // Unmatched glob on Android-x86 is a harmless ip error.
+    "for d in /sys/class/net/enp*; do n=${d##*/}; ip link set $n down; ip link set $n name eth0; done",
     "ip link set wifi_eth down",
     "ip link set wifi_eth name eth0",
     "ip link set eth0 up",
@@ -1724,6 +1727,14 @@ pub fn run_fgo_test(
                 .to_string(),
         );
     }
+    // Dismiss the keyguard (Bliss/Android 12 boots to a lock screen; Android-x86
+    // 9 does not). Best-effort via adb: wm dismiss-keyguard + MENU unlock key.
+    // Repeated right before launch below (the lock re-engages on timeout).
+    let _ = s.adb_shell(
+        "wm dismiss-keyguard; input keyevent 82; svc power stayon true",
+        Duration::from_secs(15),
+    );
+    s.wait_seconds(Duration::from_secs(3));
 
     // --- Houdini translator (must be in place before ARM .so loads) -------
     // Push while the install below runs; the guest nativebridge service
@@ -1903,6 +1914,12 @@ pub fn run_fgo_test(
         s.steps
             .push(format!("immersive_mode_confirmations=confirmed seeded (verify: {verify})"));
     }
+    // Unlock again right before launch (keyguard re-locks during install).
+    let _ = s.adb_shell(
+        "wm dismiss-keyguard; input keyevent 82",
+        Duration::from_secs(15),
+    );
+    s.wait_seconds(Duration::from_secs(2));
     let launch_out = s
         .adb_shell(
             "monkey -p com.aniplex.fategrandorder -c android.intent.category.LAUNCHER 1",
@@ -1925,7 +1942,7 @@ pub fn run_fgo_test(
     s.steps.push(format!("screendump@20s: {sd1}"));
     let focus = s
         .adb_shell(
-            "dumpsys window windows | grep -iE 'mCurrentFocus|mFocusedApp'",
+            "dumpsys window windows | grep -iE 'mCurrentFocus|mFocusedApp'; dumpsys activity activities 2>/dev/null | grep -iE 'mResumedActivity|topResumedActivity' | head -3",
             Duration::from_secs(15),
         )
         .map(|o| o.trim().to_string())
@@ -2011,7 +2028,7 @@ pub fn run_fgo_test(
             // game's own connections), then one line per thread (STATE from
             // /proc/<tid>/status — $3 of stat mis-parses when comm contains
             // spaces), then kernel stacks only for the likely-native threads.
-            let snap_script = "#!/system/bin/sh\npid=$1\necho SNAP-BEGIN pid=$pid\necho SNAP-SOCKETS\nfor f in /proc/$pid/fd/*; do link=$(readlink $f 2>/dev/null); case \"$link\" in socket:*) ino=$(echo $link | sed 's/socket:\\[\\([0-9]*\\)\\]/\\1/'); grep -h \" $ino \" /proc/net/tcp /proc/net/tcp6 2>/dev/null | sed \"s/^/SOCK$ino /\";; esac; done\necho SNAP-THREADS\nfor d in /proc/$pid/task/*; do t=$(basename $d); echo \"TID $t COMM $(cat $d/comm 2>/dev/null) STATE $(grep ^State: $d/status 2>/dev/null | cut -f2-) WCHAN $(cat $d/wchan 2>/dev/null)\"; done\necho SNAP-STACKS\nfor d in /proc/$pid/task/*; do c=$(cat $d/comm 2>/dev/null); case \"$c\" in *Unity*|*unity*|*il2cpp*|*cri*|*CRI*|*Game*|*Thread*|*pool*) echo \"STACK $(basename $d) $c\"; cat $d/stack 2>/dev/null | head -5;; esac; done\necho SNAP-CPU\nawk '{print \"PIDSTAT utime_stime\", $14, $15}' /proc/$pid/stat\nfor d in /proc/$pid/task/*; do c=$(cat $d/comm 2>/dev/null); case \"$c\" in UnityMain) echo \"TIDSTAT $(basename $d) $(awk '{print $14, $15}' $d/stat 2>/dev/null)\";; esac; done\necho SNAP-DATA\nls -la /data/data/com.aniplex.fategrandorder/files 2>&1 | head -30\necho SNAP-DATA2\ndu -sh /data/data/com.aniplex.fategrandorder/files /data/media/0/Android/data/com.aniplex.fategrandorder 2>&1; find /data/media/0/Android/data/com.aniplex.fategrandorder -maxdepth 3 2>/dev/null | head -40; df -h /data /storage/emulated 2>/dev/null | head -6\necho SNAP-IO\ncat /proc/$pid/io 2>/dev/null\necho SNAP-DU\ndu -sm /data/data/com.aniplex.fategrandorder/files/* /data/data/com.aniplex.fategrandorder/files/.[!.]* 2>/dev/null | sort -rn | head -15; echo SNAP-EXT; find /data/media/0/Android/data/com.aniplex.fategrandorder 2>/dev/null | head -30; du -sm /data/media/0/Android/data/com.aniplex.fategrandorder/* 2>/dev/null | head\necho SNAP-END\n";
+            let snap_script = "#!/system/bin/sh\npid=$1\necho SNAP-BEGIN pid=$pid\necho SNAP-SOCKETS\nfor f in /proc/$pid/fd/*; do link=$(readlink $f 2>/dev/null); case \"$link\" in socket:*) ino=$(echo $link | sed 's/socket:\\[\\([0-9]*\\)\\]/\\1/'); grep -h \" $ino \" /proc/net/tcp /proc/net/tcp6 2>/dev/null | sed \"s/^/SOCK$ino /\";; esac; done\necho SNAP-THREADS\nfor d in /proc/$pid/task/*; do t=$(basename $d); echo \"TID $t COMM $(cat $d/comm 2>/dev/null) STATE $(grep ^State: $d/status 2>/dev/null | cut -f2-) WCHAN $(cat $d/wchan 2>/dev/null)\"; done\necho SNAP-STACKS\nfor d in /proc/$pid/task/*; do c=$(cat $d/comm 2>/dev/null); case \"$c\" in *Unity*|*unity*|*il2cpp*|*cri*|*CRI*|*Game*|*Thread*|*pool*) echo \"STACK $(basename $d) $c\"; cat $d/stack 2>/dev/null | head -5;; esac; done\necho SNAP-CPU\nawk '{print \"PIDSTAT utime_stime\", $14, $15}' /proc/$pid/stat\nfor d in /proc/$pid/task/*; do c=$(cat $d/comm 2>/dev/null); case \"$c\" in UnityMain) echo \"TIDSTAT $(basename $d) $(awk '{print $14, $15}' $d/stat 2>/dev/null)\";; esac; done\necho SNAP-DATA\nls -la /data/data/com.aniplex.fategrandorder/files 2>&1 | head -30\necho SNAP-DATA2\ndu -sh /data/data/com.aniplex.fategrandorder/files /data/media/0/Android/data/com.aniplex.fategrandorder 2>&1; find /data/media/0/Android/data/com.aniplex.fategrandorder -maxdepth 3 2>/dev/null | head -40; df -h /data /storage/emulated 2>/dev/null | head -6; echo SNAP-FILES; find /data/data/com.aniplex.fategrandorder/files/data /data/data/com.aniplex.fategrandorder/files/Unity -type f 2>/dev/null | head -25; ls -la /data/data/com.aniplex.fategrandorder/files/data 2>/dev/null | head -15\necho SNAP-IO\ncat /proc/$pid/io 2>/dev/null\necho SNAP-DU\ndu -sm /data/data/com.aniplex.fategrandorder/files/* /data/data/com.aniplex.fategrandorder/files/.[!.]* 2>/dev/null | sort -rn | head -15; echo SNAP-EXT; find /data/media/0/Android/data/com.aniplex.fategrandorder 2>/dev/null | head -30; du -sm /data/media/0/Android/data/com.aniplex.fategrandorder/* 2>/dev/null | head\necho SNAP-END\n";
             let script_path = std::env::temp_dir().join("zero-sail-snap.sh");
             if std::fs::write(&script_path, snap_script).is_ok() {
                 let _ = s.adb_device(
@@ -2162,7 +2179,7 @@ pub fn run_fgo_test(
     for attempt in 1..=4u32 {
         let f = s
             .adb_shell(
-                "dumpsys window windows | grep mCurrentFocus",
+                "dumpsys window windows | grep mCurrentFocus; dumpsys activity activities 2>/dev/null | grep -iE 'mResumedActivity|topResumedActivity' | head -3",
                 Duration::from_secs(10),
             )
             .unwrap_or_default();
@@ -2191,7 +2208,9 @@ pub fn run_fgo_test(
     let drive_taps: &[(f32, f32, u64, &str)] = &[
         (0.50, 0.50, 20, "tap center (advance splash)"),
         (0.50, 0.50, 20, "tap center again"),
-        (0.50, 0.65, 20, "tap lower-center (touch-to-start area)"),
+        // Data-update confirmation dialog (reached on Bliss): right button
+        // データ更新開始 "start data update" at ~(0.64,0.71); left is Cancel.
+        (0.64, 0.71, 30, "tap data-update START (right button)"),
         (0.50, 0.50, 20, "tap center (post-download prompt?)"),
         (0.50, 0.50, 25, "tap center (late transition?)"),
     ];
@@ -2257,7 +2276,7 @@ pub fn run_fgo_test(
     // Re-query focus after driving (the 20 s value may be stale).
     let focus = s
         .adb_shell(
-            "dumpsys window windows | grep -iE 'mCurrentFocus|mFocusedApp'",
+            "dumpsys window windows | grep -iE 'mCurrentFocus|mFocusedApp'; dumpsys activity activities 2>/dev/null | grep -iE 'mResumedActivity|topResumedActivity' | head -3",
             Duration::from_secs(15),
         )
         .map(|o| o.trim().to_string())
@@ -2349,10 +2368,9 @@ pub fn run_fgo_test(
     let launched = focus.contains("aniplex");
     if render_crashed {
         Err(format!(
-            "{}\nfgo-test BLOCKED AT RENDER: FGO launched and ran under Houdini, then crashed in \
-             Unity nativeRender — a JNI call left a pending exception (NumberFormatException: \
-             s == null from Integer.parseInt) and ART aborted on the next JNI call \
-             (see logcat highlights + tombstone_00.txt)",
+            "{}\nfgo-test BLOCKED AT RENDER: FGO launched and ran under the ARM bridge, then \
+             crashed in UnityMain (SIGABRT/SIGSEGV or uncaught JNI pending exception; \
+             see logcat highlights / tombstone)",
             s.steps.join("\n")
         )
         .into())

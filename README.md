@@ -67,25 +67,38 @@ macOS (`hvf`) later. Not a finished product; see the tiers below.
       earlier taps at y≈261 missed below the bubble and BACK is a designed
       no-op there. The guest has no ARM64 bridge (`abilist64=x86_64` only),
       so the arm64 bundle is expected to fail `NO_MATCHING_ABIS`.
-      *Stall characterization (disclaimer → black screen, ~90 s in, persists
-      ≥12 min):* with the overlay fixed, taps reach the game but the screen
-      goes black and never advances. Evidence from strace (all 103 threads,
-      30 s), `/proc` snapshots, and a ptrace PC/stack sampler
-      (`tools/pcdump`, SEIZE-based): UnityMain executes a tight guest-code
-      loop in Houdini's translation cache (RSP/stack return addresses in
-      libunity + il2cpp frames) while the Loading/CRI worker threads sit
-      futex-parked; the process makes **zero** network syscalls and zero
-      file reads in the stall window (guest DNS/connect/TLS to
+      *Stall characterization (Android-x86 9, disclaimer → black screen,
+      ~90 s in, persists ≥12 min):* with the overlay fixed, taps reach the
+      game but the screen goes black and never advances. Evidence from
+      strace (all 103 threads, 30 s), `/proc` snapshots, and a ptrace
+      PC/stack sampler (`tools/pcdump`, SEIZE-based): UnityMain executes a
+      tight guest-code loop in Houdini's translation cache (RSP/stack return
+      addresses in libunity + il2cpp frames) while the Loading/CRI worker
+      threads sit futex-parked; the process makes **zero** network syscalls
+      and zero file reads in the stall window (guest DNS/connect/TLS to
       `game.fate-go.jp`/`data.fate-go.jp` verified working from the shell;
       game sockets are established then abandoned). So the wait is local —
       most consistent with an async-load completion (futex/atomic signal)
       lost under Houdini 9 vs Unity 6000.0.68f1, i.e. a translator
-      incompatibility rather than a network problem. Next experiment queued:
-      same harness on a newer-bridge guest (Bliss 11) as an A/B test.
+      incompatibility rather than a network problem.
+      *Bliss A/B (the stall disappears):* the same harness on BlissOS 15.9.2
+      (Android 12, Houdini in-system; see Usage) renders the disclaimer,
+      shows the data-update prompt, and **completes the 1.37 GB asset
+      download (Tier C)** — then deterministically crashes during title
+      loading in the graphics thread (`malloc(16777240) failed` →
+      `std::bad_alloc`, or a null deref in libhoudini), independent of guest
+      RAM (6/8/10 GiB): consistent with 32-bit VA exhaustion in the
+      translated process (2.2 GiB mapped already at the Android-x86 stall
+      point). The arm64 bundle on Bliss installs but crashes instantly
+      (SIGSEGV at 0xdead0000 in UnityMain), so ARM64 translation there is
+      not viable for this title yet. Login (Tier D) was not reached; note
+      Play Integrity token requests already fail in-guest.
       Diagnostics tooling: `scripts/prepare-strace-guest.py` fetches Alpine
       strace/eu-stack + libs into `images/strace-guest/`; `fgo-test` runs
       network strace + PC sampling + root `/proc` snapshots automatically
-      (`--rounds N` shortens the late-observation phase).
+      (`--rounds N` shortens the late-observation phase). The serial-root
+      diagnostics only exist on Android-x86 9 (Bliss has no console shell);
+      the core install/launch/drive flow works on both.
 
 ## Usage
 
@@ -104,6 +117,14 @@ cargo run -- fgo-test         # Phase 4: install splits from images/fgo/armeabi_
                               # (--rounds N shortens late observation; default 8)
 python scripts/prepare-strace-guest.py  # fetch in-guest strace tools (+ build
                               # tools/pcdump per that script's docstring)
+# Bliss A/B guest (manual prep; ISO is gitignored):
+#   download Bliss-v15.9.2-x86_64-OFFICIAL-gapps-20241012.iso (SourceForge,
+#   blissos-x86 project) into images/, then:
+#   tar -xf images/bliss-v15.9.2.iso -C images/bliss kernel initrd.img
+#   cargo run -- fgo-test --rounds 6 --kernel images/bliss/kernel \
+#     --initrd images/bliss/initrd.img --cdrom images/bliss-v15.9.2.iso \
+#     --disk images/bliss-data.qcow2 \
+#     --append "root=/dev/ram0 console=ttyS0,115200 loglevel=7 SETUPWIZARD=0 DATA=/dev/sda1 nomodeset HWACCEL=0"
 cargo test                    # unit tests (accel selection, QEMU args)
 ```
 
