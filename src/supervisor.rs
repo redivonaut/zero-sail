@@ -4,8 +4,11 @@
 //! QEMU and speaking QMP to it comes once QEMU is installed; until then the
 //! `plan` subcommand prints the exact command that would be run.
 
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct QemuConfig {
@@ -99,6 +102,152 @@ pub fn locate_qemu() -> Option<QemuInfo> {
         }
     }
     None
+}
+
+/// Spawn QEMU with the given config. Stdout/stderr are inherited so QEMU's
+/// own errors (e.g. a WHPX failure) are visible in our console.
+pub fn spawn_qemu(binary: &Path, cfg: &QemuConfig) -> std::io::Result<Child> {
+    Command::new(binary).args(cfg.build_args()).spawn()
+}
+
+/// Minimal QMP (QEMU Monitor Protocol) client over TCP:
+/// read greeting -> `qmp_capabilities` -> commands -> `quit`.
+pub struct QmpClient {
+    writer: TcpStream,
+    reader: BufReader<TcpStream>,
+    greeting: serde_json::Value,
+}
+
+impl QmpClient {
+    pub fn connect(port: u16, child: &mut Child) -> Result<Self, Box<dyn std::error::Error>> {
+        let addr = format!("127.0.0.1:{port}");
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let stream = loop {
+            match TcpStream::connect(&addr) {
+                Ok(s) => break s,
+                Err(e) => {
+                    if let Some(status) = child.try_wait()? {
+                        return Err(
+                            format!("QEMU exited early ({status}) while waiting for QMP at {addr}")
+                                .into(),
+                        );
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(format!("timed out connecting to QMP at {addr}: {e}").into());
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        };
+        stream.set_read_timeout(Some(Duration::from_secs(10)))?;
+        let writer = stream.try_clone()?;
+        let mut client = Self {
+            writer,
+            reader: BufReader::new(stream),
+            greeting: serde_json::Value::Null,
+        };
+        client.greeting = client.read_message()?;
+        if client.greeting.get("QMP").is_none() {
+            return Err(format!("expected QMP greeting, got {}", client.greeting).into());
+        }
+        Ok(client)
+    }
+
+    fn read_message(&mut self) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        let mut line = String::new();
+        if self.reader.read_line(&mut line)? == 0 {
+            return Err("QMP connection closed".into());
+        }
+        Ok(serde_json::from_str(&line)?)
+    }
+
+    /// Execute a QMP command, skipping async events, returning the `return` value.
+    pub fn execute(
+        &mut self,
+        command: &str,
+    ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        writeln!(self.writer, "{}", serde_json::json!({"execute": command}))?;
+        self.writer.flush()?;
+        loop {
+            let msg = self.read_message()?;
+            if msg.get("event").is_some() {
+                continue;
+            }
+            if let Some(v) = msg.get("return") {
+                return Ok(v.clone());
+            }
+            if let Some(e) = msg.get("error") {
+                return Err(format!("QMP {command} failed: {e}").into());
+            }
+        }
+    }
+
+    pub fn greeting_version(&self) -> String {
+        match self.greeting.pointer("/QMP/version/qemu") {
+            Some(v) => format!(
+                "{}.{}.{}",
+                v.get("major").and_then(|x| x.as_u64()).unwrap_or(0),
+                v.get("minor").and_then(|x| x.as_u64()).unwrap_or(0),
+                v.get("micro").and_then(|x| x.as_u64()).unwrap_or(0)
+            ),
+            None => "unknown".to_string(),
+        }
+    }
+}
+
+/// Smoke test: spawn QEMU with no guest/disk, connect QMP, query status and
+/// version, then quit cleanly. Proves exe -> QEMU -> hypervisor works
+/// (on Windows, QEMU internally creates and destroys the WHP partition).
+pub fn run_smoke(cfg: &QemuConfig) -> Result<String, Box<dyn std::error::Error>> {
+    let info = locate_qemu()
+        .ok_or("qemu-system-x86_64 not found (see `check-qemu` for install hints)")?;
+    let mut steps = vec![format!(
+        "launching {} (-accel {}, -m {} MiB, display {})",
+        info.path.display(),
+        cfg.accel,
+        cfg.memory_mb,
+        if cfg.headless { "none" } else { "sdl" }
+    )];
+    let mut child = spawn_qemu(&info.path, cfg)?;
+
+    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+        let mut qmp = QmpClient::connect(cfg.qmp_port, &mut child)?;
+        steps.push(format!("QMP connected (QEMU {})", qmp.greeting_version()));
+        qmp.execute("qmp_capabilities")?;
+        steps.push("capabilities negotiated".to_string());
+        let status = qmp.execute("query-status")?;
+        steps.push(format!("query-status: {status}"));
+        let version = qmp.execute("query-version")?;
+        steps.push(format!("query-version: {version}"));
+        let _ = qmp.execute("quit");
+        Ok(())
+    })();
+
+    // Wait for the child to exit (deadline), killing it if it refuses.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut exited = None;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            exited = Some(status);
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if exited.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(match result {
+            Err(e) => e,
+            Ok(()) => "QEMU did not exit after QMP quit".into(),
+        });
+    }
+    result?;
+    steps.push(format!("QEMU exited cleanly ({})", exited.unwrap()));
+    steps.push("smoke OK: no guest was booted (no disk image yet)".to_string());
+    Ok(steps.join("\n"))
 }
 
 /// Render a command line (binary + args) for display, quoting args with spaces.

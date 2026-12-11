@@ -13,10 +13,43 @@ USAGE:
   fgo-emu check-qemu         Locate qemu-system-x86_64 and print its version
   fgo-emu plan [--accel A] [--memory MB] [--smp N]
                              Print the QEMU command line that would be run (dry run)
+  fgo-emu smoke [--accel A] [--memory MB] [--smp N]
+                             Spawn QEMU (no guest), QMP status check, clean quit
   fgo-emu help               This text
 
 With no subcommand, `probe` runs.
 ";
+
+/// Parse `--accel`, `--memory`, `--smp` flags (args[0] is the subcommand).
+fn parse_config_args(args: &[String], mut cfg: QemuConfig) -> QemuConfig {
+    let mut i = 1;
+    while i < args.len() {
+        let next = args.get(i + 1);
+        match args[i].as_str() {
+            "--accel" => {
+                if let Some(v) = next {
+                    cfg.accel = v.clone();
+                }
+                i += 1;
+            }
+            "--memory" => {
+                if let Some(v) = next {
+                    cfg.memory_mb = v.parse().unwrap_or(cfg.memory_mb);
+                }
+                i += 1;
+            }
+            "--smp" => {
+                if let Some(v) = next {
+                    cfg.smp = v.parse().unwrap_or(cfg.smp);
+                }
+                i += 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    cfg
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -51,36 +84,13 @@ fn main() -> ExitCode {
             }
         },
         "plan" => {
-            let mut cfg = QemuConfig {
-                accel: probe::run().recommended_accel,
-                ..QemuConfig::default()
-            };
-            let mut i = 1;
-            while i < args.len() {
-                let next = args.get(i + 1);
-                match args[i].as_str() {
-                    "--accel" => {
-                        if let Some(v) = next {
-                            cfg.accel = v.clone();
-                        }
-                        i += 1;
-                    }
-                    "--memory" => {
-                        if let Some(v) = next {
-                            cfg.memory_mb = v.parse().unwrap_or(cfg.memory_mb);
-                        }
-                        i += 1;
-                    }
-                    "--smp" => {
-                        if let Some(v) = next {
-                            cfg.smp = v.parse().unwrap_or(cfg.smp);
-                        }
-                        i += 1;
-                    }
-                    _ => {}
-                }
-                i += 1;
-            }
+            let cfg = parse_config_args(
+                &args,
+                QemuConfig {
+                    accel: probe::run().recommended_accel,
+                    ..QemuConfig::default()
+                },
+            );
             let binary = supervisor::locate_qemu()
                 .map(|info| info.path)
                 .unwrap_or_else(|| PathBuf::from("qemu-system-x86_64"));
@@ -90,6 +100,25 @@ fn main() -> ExitCode {
             );
             println!("(dry run — nothing was started; guest image/disk args arrive in Phase 2)");
             ExitCode::SUCCESS
+        }
+        "smoke" => {
+            let cfg = parse_config_args(
+                &args,
+                QemuConfig {
+                    accel: probe::run().recommended_accel,
+                    ..QemuConfig::default()
+                },
+            );
+            match supervisor::run_smoke(&cfg) {
+                Ok(summary) => {
+                    println!("{summary}");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("smoke FAILED: {e}");
+                    ExitCode::FAILURE
+                }
+            }
         }
         "help" | "-h" | "--help" => {
             print!("{USAGE}");

@@ -10,9 +10,10 @@ macOS (`hvf`) later. Not a finished product; see the tiers below.
 - [x] **Phase 0 — hardware probe** (`src/probe.rs`): OS/arch, CPUID-based
       virtualization detection (AMD SVM / nested paging, Intel VMX), memory,
       disks, recommended QEMU accelerator.
-- [x] **Phase 1 — QEMU supervisor skeleton** (`src/supervisor.rs`): locate
-      `qemu-system-x86_64`, build launch args, dry-run `plan`. Spawning QEMU
-      and speaking QMP lands next, once QEMU is installed.
+- [x] **Phase 1 — QEMU supervisor** (`src/supervisor.rs`): locate
+      `qemu-system-x86_64`, build launch args, dry-run `plan`, and `smoke`
+      (spawn QEMU under WHPX with no guest, QMP status/version check, clean
+      quit). Next: boot an actual guest.
 - [ ] **Phase 2 — Android boot**: guest disk images, headless boot, `adb`.
 - [ ] **Phase 3 — display + input**: SDL window, screenshots via QMP.
 - [ ] **Phase 4 — FGO investigation**: install the APK (supplied by you),
