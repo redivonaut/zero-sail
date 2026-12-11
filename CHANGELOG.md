@@ -120,7 +120,10 @@ icon, installer, first-run UX) is planned but undecided; see
     to file, root `/proc` smaps captures (45 s / drive / late
     labels), and — on Android-x86 only, where the serial shell
     answers — network strace and the `tools/pcdump` SEIZE-based
-    PC/stack sampler. See [docs/diagnostics.md](docs/diagnostics.md).
+    PC/stack sampler. An external `scripts/fps-overlay.py` adds a
+    live always-on-top sampled frame-change/FPS analytics overlay
+    (distinct-hash rate, dump durations, QMP status) for watching a
+    running guest. See [docs/diagnostics.md](docs/diagnostics.md).
 
 ### Changed
 

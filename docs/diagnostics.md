@@ -337,6 +337,31 @@ How to read it:
   only a few states, and the opening disclaimer is static — so a
   near-zero estimate there says nothing about rendering speed.
 
+### Live overlay (`scripts/fps-overlay.py`)
+
+For watching while a guest runs, `fps-overlay.py` uses the same
+screendump-hash method continuously and shows it in a small
+always-on-top window (top-right corner by default; `--corner` and
+`--alpha` adjust placement/opacity, `--no-window` prints console
+lines instead):
+
+```bash
+python scripts/fps-overlay.py --interval 0.5
+```
+
+The big number is the sampled frame-change rate over a sliding
+window (`--window-seconds`, default 10 s); the detail lines add the
+distinct-hash rate/ratio, effective sampling rate vs cap, mean/max
+screendump durations, PNG/PPM counts, failures, and QMP guest
+status (so a guest paused by an external `savevm` is visible). Drag
+the window over the QEMU SDL window (`--window`) and watch it there.
+It is a host-side window, not text drawn inside the guest
+framebuffer, and like `measure-fps.py` it never quits QEMU — closing
+it or Ctrl-C only disconnects. Frequent dumps contend with
+supervisor QMP operations, so prefer `--interval 0.5` during long
+supervisor runs and run bursts between supervisor operations when
+you need undisturbed timings.
+
 ### What to expect
 
 Set expectations from the stack, not from the number: Bliss 16's
