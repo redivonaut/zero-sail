@@ -43,7 +43,8 @@ macOS (`hvf`) later. Not a finished product; see the tiers below.
 - [ ] **Phase 4 — FGO investigation** (`fgo-test`): install the user-supplied
       FGO splits, launch, classify from screendumps + logcat.
       **Result so far: Tier A solid wherever the bundle launches; Tier C
-      (1.37 GB download completes) on Bliss 15 ARM32; Tiers B/D not yet
+      (1.37 GB download completes) on Bliss 15 ARM32, download under way
+      (79.1% observed) on Bliss 16 under TCG; Tiers B/D not yet
       reached on any guest.** Details and evidence:
       [Phase 4 results](#phase-4-results-so-far) below.
 
@@ -173,21 +174,27 @@ cargo run -- fgo-test         # Phase 4: install splits from images/fgo/armeabi_
                               # (--rounds N shortens late observation; default 8)
 python scripts/prepare-strace-guest.py  # fetch in-guest strace tools (+ build
                               # tools/pcdump per that script's docstring)
-# Bliss A/B guests (profiles built in; prep downloads+verifies+extracts):
+# Bliss guests (profiles built in; prep downloads+verifies+extracts):
 python scripts/prepare-bliss.py            # Bliss 15.9.2 (Houdini bridge)
 python scripts/prepare-bliss.py --version 16  # Bliss 16.9.7 (ndk_translation)
 cargo run -- boot-android --guest bliss
-cargo run -- fgo-test --guest bliss --rounds 6
-cargo run -- fgo-test --guest bliss16 --apk-dir images/fgo/arm64_v8a
+cargo run -- fgo-test --guest bliss --rounds 6 --window  # --window: interactive SDL window
+# Bliss 16 under the default WHPX aborts (ndk_translation F16C check, see
+# Phase 4 results); the known-working form is TCG, which is slow, so allow
+# many rounds:
+cargo run -- fgo-test --guest bliss16 --apk-dir images/fgo/arm64_v8a --accel tcg --cpu max --rounds 30
 cargo test                    # unit tests (accel selection, QEMU args)
 ```
 
 ## Success tiers (what "done" means for research)
 
+Listed in the order the game flow reaches them (download before title,
+despite the B/C lettering):
+
 - **S** — Android boots under this launcher
 - **A** — FGO installs/launches (splash screen)
-- **B** — Title screen renders, touch input works
 - **C** — Asset download progresses
+- **B** — Title screen renders, touch input works
 - **D** — Login reached (integrity/emulator checks may block here; a clean,
       documented rejection is a valid result)
 
