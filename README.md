@@ -157,7 +157,14 @@ was `waited 26s` to `boot_completed=1`, vs ~3 min cold. Note restore
 reverts the disk to the snapshot point, so post-snapshot
 installs/downloads are redone — snapshots save boot time, not game
 progress. `--snapshot-before-shutdown <tag>` instead checkpoints at the
-end of a run (e.g. post-download) for the same kind of restore. Keyguard
+end of a run (e.g. post-download) for the same kind of restore. Restoring
+a mid-download checkpoint via plain `fgo-test` would still reinstall and
+relaunch (killing the running game), so `fgo-test --skip-install` resumes
+a restored session instead: it skips install-multiple, the Houdini
+push/wait, the logcat clear, and the monkey launch, and lets the
+drive/late phases shepherd the already-running app. Whether a restored
+download's network connections resume cleanly is exactly what the
+in-progress Bliss 16 classification run measures. Keyguard
 unlock now also sends a swipe-up, which snapshot-restored Bliss 16
 guests need.
 
@@ -262,7 +269,7 @@ cargo test                    # unit tests (accel selection, QEMU args)
 
 - [Architecture](docs/architecture.md) — how the CLI, supervisor, QEMU/QMP/serial/adb driving, the `DATA=` disk/formatter, and run outputs fit together.
 - [Guests](docs/guests.md) — built-in guest profiles, kernel append lines, ARM bridges, accel/CPU constraints, and prep scripts.
-- [Snapshots](docs/snapshots.md) — `--snapshot-after-boot` / `--loadvm` / `--snapshot-before-shutdown`: mechanics, tag rules, and restore trade-offs.
+- [Snapshots](docs/snapshots.md) — `--snapshot-after-boot` / `--loadvm` / `--snapshot-before-shutdown` / `--skip-install`: mechanics, tag rules, and restore trade-offs.
 - [Troubleshooting](docs/troubleshooting.md) — recorded failure signatures as symptom → cause → fix/diagnostic.
 - [Development](docs/development.md) — build/test/run commands, repo layout, environment variables, `images/` policy, and code-style notes.
 - [User guide](docs/user-guide.md) — clean-Windows first run: prerequisites, guest prep, first boot, your own splits, screens and timings you will see.

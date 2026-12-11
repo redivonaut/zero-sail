@@ -51,6 +51,7 @@ USAGE:
                              [--adb-port N] [--net-device D] [--accel A]
                              [--memory MB] [--smp N] [--cpu C] [--machine M] [--window]
                              [--loadvm TAG] [--snapshot-after-boot TAG] [--snapshot-before-shutdown TAG]
+                             [--skip-install]
                              Phase 4 discrimination test: install the APK
                              splits in DIR (extracted from the user's .xapk)
                              with adb install-multiple, launch FGO, capture
@@ -71,6 +72,11 @@ USAGE:
                              (end-of-run checkpoint, e.g. post-download);
                              restoring it reverts the disk to that checkpoint
                              and requires the same accel/cpu/smp/memory.
+                             `--skip-install` resumes a `--loadvm` session
+                             without reinstalling or relaunching (FGO already
+                             installed/running in the snapshot; skips
+                             install-multiple, the nativebridge wait, the
+                             logcat clear, and the monkey launch).
   zero-sail help               This text
 
 With no subcommand, `probe` runs.
@@ -79,7 +85,8 @@ With no subcommand, `probe` runs.
 /// Apply the shared `QemuConfig` flags to `cfg` and return it: `--accel`,
 /// `--memory` (MB), `--smp`, `--cpu`, `--machine`, `--audio-device`
 /// (`none` clears it), `--window` (clears `headless` for an SDL window),
-/// `--loadvm`, `--snapshot-after-boot`, and `--snapshot-before-shutdown`.
+/// `--loadvm`, `--snapshot-after-boot`, `--snapshot-before-shutdown`, and
+/// `--skip-install` (`fgo-test` resume mode; see `QemuConfig::skip_install`).
 /// Scanning starts at `args[1]` (`args[0]` is the subcommand); value flags
 /// consume the following arg, and a missing or unparseable numeric value
 /// leaves the current setting unchanged. Unknown flags are ignored
@@ -147,6 +154,11 @@ fn parse_config_args(args: &[String], mut cfg: QemuConfig) -> QemuConfig {
                     cfg.snapshot_before_shutdown = Some(v.clone());
                 }
                 i += 1;
+            }
+            "--skip-install" => {
+                // fgo-test resume mode (see QemuConfig::skip_install):
+                // supervisor-side only, takes no value, emits no QEMU arg.
+                cfg.skip_install = true;
             }
             _ => {}
         }

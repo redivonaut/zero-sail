@@ -107,6 +107,14 @@ pub struct QemuConfig {
     /// (e.g. post-download state); accel/cpu/smp/memory/machine must
     /// match capture.
     pub snapshot_before_shutdown: Option<String>,
+    /// `fgo-test` only: resume a snapshot-restored session without
+    /// reinstalling or relaunching. FGO must already be installed (and,
+    /// for a mid-download checkpoint, still running) in the restored
+    /// snapshot. Skips `install-multiple` (which would kill the running
+    /// game process), the nativebridge-ready wait, the logcat clear, and
+    /// the monkey launch; the drive/late phases then shepherd the
+    /// restored process. Supervisor-side only: never emits a QEMU arg.
+    pub skip_install: bool,
 }
 
 impl Default for QemuConfig {
@@ -133,6 +141,7 @@ impl Default for QemuConfig {
             loadvm: None,
             snapshot_after_boot: None,
             snapshot_before_shutdown: None,
+            skip_install: false,
         }
     }
 }
@@ -1956,6 +1965,10 @@ fn capture_smaps(s: &AndroidSession, dir: &Path, label: &str) -> String {
 /// as `fgo-logcat.txt`. Root-serial diagnostics (pc-dump, stall
 /// snapshots, strace) run only when the serial diag batch was sent
 /// (`AndroidSession` serial shell present; see module docs).
+/// `cfg.skip_install` resumes a `--loadvm` snapshot in which FGO is
+/// already installed/running: install-multiple, the Houdini push/wait,
+/// the logcat clear, and the monkey launch are skipped so the restored
+/// process (e.g. mid-download) is shepherded rather than killed.
 pub fn run_fgo_test(
     cfg: &QemuConfig,
     boot_timeout: Duration,
@@ -2025,8 +2038,15 @@ pub fn run_fgo_test(
 
     // --- Houdini translator (must be in place before ARM .so loads) -------
     // Push while the install below runs; the guest nativebridge service
-    // picks the file up on its mount loop within ~30 s.
-    s.push_houdini_if_present();
+    // picks the file up on its mount loop within ~30 s. In --skip-install
+    // resume mode the restored session already has its bridge loaded.
+    if cfg.skip_install {
+        s.steps.push(
+            "--skip-install set: skipping Houdini sfs push (restored session)".to_string(),
+        );
+    } else {
+        s.push_houdini_if_present();
+    }
 
     // Guest audio state (post-boot, via adb): evidence for whether
     // AudioManager's PROPERTY_OUTPUT_SAMPLE_RATE is populated — null there
@@ -2054,33 +2074,48 @@ pub fn run_fgo_test(
         .iter()
         .map(|p| p.display().to_string())
         .collect();
-    let mut install_args: Vec<&str> = vec!["install-multiple", "-r"];
-    install_args.extend(path_strs.iter().map(|s| s.as_str()));
-    // Reconnect + one retry: a prior adb push failure can wedge the sync
-    // session ("failed to write" on the host side).
-    let addr = s.adb_addr.clone();
-    let _ = s.adb_raw(&["connect", &addr], Duration::from_secs(10));
-    let mut install_out = s
-        .adb_device(&install_args, Duration::from_secs(600))
-        .unwrap_or_else(|| "<adb install-multiple produced no output>".to_string());
-    if !install_out.contains("Success") {
-        s.steps
-            .push("install-multiple did not report Success; reconnecting and retrying once".to_string());
+    let install_text = if cfg.skip_install {
+        // Resume mode: FGO is already installed (and possibly running
+        // mid-download) in the restored snapshot. install-multiple -r
+        // would kill the running process and discard its in-RAM download
+        // state, so skip it; the pm path check below still verifies the
+        // package is present.
+        s.steps.push(
+            "--skip-install set: skipping adb install-multiple (resuming restored session)"
+                .to_string(),
+        );
+        String::new()
+    } else {
+        let mut install_args: Vec<&str> = vec!["install-multiple", "-r"];
+        install_args.extend(path_strs.iter().map(|s| s.as_str()));
+        // Reconnect + one retry: a prior adb push failure can wedge the sync
+        // session ("failed to write" on the host side).
+        let addr = s.adb_addr.clone();
         let _ = s.adb_raw(&["connect", &addr], Duration::from_secs(10));
-        install_out = s
+        let mut install_out = s
             .adb_device(&install_args, Duration::from_secs(600))
             .unwrap_or_else(|| "<adb install-multiple produced no output>".to_string());
-    }
-    let install_text = install_out.trim().to_string();
-    s.steps
-        .push(format!("adb install-multiple [{}]: {}", apk_names.join(", "), install_text));
+        if !install_out.contains("Success") {
+            s.steps
+                .push("install-multiple did not report Success; reconnecting and retrying once".to_string());
+            let _ = s.adb_raw(&["connect", &addr], Duration::from_secs(10));
+            install_out = s
+                .adb_device(&install_args, Duration::from_secs(600))
+                .unwrap_or_else(|| "<adb install-multiple produced no output>".to_string());
+        }
+        let t = install_out.trim().to_string();
+        s.steps
+            .push(format!("adb install-multiple [{}]: {}", apk_names.join(", "), t));
+        t
+    };
 
     let pm_path = s
         .adb_shell("pm path com.aniplex.fategrandorder", Duration::from_secs(10))
         .map(|o| o.trim().to_string())
         .unwrap_or_default();
     s.steps.push(format!("pm path: {pm_path}"));
-    let install_ok = install_text.contains("Success") && !pm_path.is_empty();
+    let install_ok =
+        (cfg.skip_install || install_text.contains("Success")) && !pm_path.is_empty();
 
     if let Some(info) = s.adb_shell(
         "dumpsys package com.aniplex.fategrandorder | grep -iE 'primaryCpuAbi|secondaryCpuAbi|versionName|codePath|legacyNativeLibrary'",
@@ -2134,19 +2169,29 @@ pub fn run_fgo_test(
     // resend. Poll for libhoudini.so, pumping serial meanwhile; launch
     // anyway after the budget so we always get a classification.
     let mut houdini_ready = false;
-    for _ in 0..24 {
-        if let Some(out) = s.adb_shell(
-            "test -s /system/lib/libhoudini.so && echo READY; getprop init.svc.nativebridge; getprop net.dns1",
-            Duration::from_secs(10),
-        ) {
-            let flat = out.trim().replace('\n', " ");
-            s.steps.push(format!("nativebridge check: {flat}"));
-            if flat.contains("READY") {
-                houdini_ready = true;
-                break;
+    if cfg.skip_install {
+        // Restored session: the bridge is already loaded (the game is
+        // running under it); polling for libhoudini.so would just burn
+        // minutes on guests whose bridge is not Houdini (Bliss 16).
+        s.steps.push(
+            "--skip-install set: skipping nativebridge-ready wait (restored session)"
+                .to_string(),
+        );
+    } else {
+        for _ in 0..24 {
+            if let Some(out) = s.adb_shell(
+                "test -s /system/lib/libhoudini.so && echo READY; getprop init.svc.nativebridge; getprop net.dns1",
+                Duration::from_secs(10),
+            ) {
+                let flat = out.trim().replace('\n', " ");
+                s.steps.push(format!("nativebridge check: {flat}"));
+                if flat.contains("READY") {
+                    houdini_ready = true;
+                    break;
+                }
             }
+            s.wait_seconds(Duration::from_secs(10));
         }
-        s.wait_seconds(Duration::from_secs(10));
     }
     s.steps
         .push(format!("houdini ready before launch: {houdini_ready}"));
@@ -2155,10 +2200,19 @@ pub fn run_fgo_test(
     // Enlarge logcat buffers (default 256 KB evicts the game's lines under
     // Play-services spam within a minute — verified), then clear so the
     // post-launch dump contains the game's whole lifetime.
-    let _ = s.adb_shell(
-        "for b in main system crash events radio; do logcat -b $b -G 16M; done; logcat -c",
-        Duration::from_secs(30),
-    );
+    if cfg.skip_install {
+        // Resume mode: keep the restored session's logcat (it holds the
+        // download's history); clearing would erase the evidence.
+        s.steps.push(
+            "--skip-install set: skipping logcat clear (preserving restored-lifetime logcat)"
+                .to_string(),
+        );
+    } else {
+        let _ = s.adb_shell(
+            "for b in main system crash events radio; do logcat -b $b -G 16M; done; logcat -c",
+            Duration::from_secs(30),
+        );
+    }
     if let Some(out) = s.adb_shell(
         "settings list global | grep -i immers; settings list secure | grep -i immers; settings get global policy_control",
         Duration::from_secs(20),
@@ -2207,13 +2261,20 @@ pub fn run_fgo_test(
         Duration::from_secs(15),
     );
     s.wait_seconds(Duration::from_secs(2));
-    let launch_out = s
-        .adb_shell(
+    let launch_out = if cfg.skip_install {
+        // Resume mode: FGO is already running in the restored snapshot;
+        // a fresh LAUNCHER intent could reset the foreground activity
+        // (and with it the in-flight download). Drive taps below take
+        // over from the current screen instead.
+        "<skipped: --skip-install resume; game already running>".to_string()
+    } else {
+        s.adb_shell(
             "monkey -p com.aniplex.fategrandorder -c android.intent.category.LAUNCHER 1",
             Duration::from_secs(30),
         )
         .map(|o| o.trim().to_string())
-        .unwrap_or_default();
+        .unwrap_or_default()
+    };
     s.steps.push(format!("launch (monkey): {launch_out}"));
 
     // Early dumps: under Houdini the game may render briefly then crash, so
@@ -2852,6 +2913,8 @@ mod tests {
             snapshot_after_boot: Some("bliss16-tcg-max-smp4-8192".to_string()),
             // snapshot_before_shutdown likewise must not emit any QEMU arg.
             snapshot_before_shutdown: Some("bliss16-before-shutdown".to_string()),
+            // skip_install is supervisor-side (fgo-test resume mode) only.
+            skip_install: true,
             ..QemuConfig::default()
         };
         let joined = cfg.build_args().join(" ");
@@ -2866,6 +2929,10 @@ mod tests {
         assert!(
             !joined.contains("snapshot-before-shutdown"),
             "snapshot_before_shutdown must not emit a QEMU arg: {joined}"
+        );
+        assert!(
+            !joined.contains("skip-install") && !joined.contains("skip_install"),
+            "skip_install must not emit a QEMU arg: {joined}"
         );
     }
 
