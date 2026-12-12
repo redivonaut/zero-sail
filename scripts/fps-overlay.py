@@ -12,9 +12,12 @@ This is a framebuffer-*change* estimate from sampled screendumps, not
 a renderer-reported FPS: it is capped by the sampling interval, it
 under-reads static screens, and a format switch (PNG<->PPM) can look
 like a picture change. Frequent screendumps also pause/occupy the
-guest briefly, so run it between supervisor operations on an
-animated screen (title/login), not during savevm or supervisor
-screendumps. The script only ever sends ``qmp_capabilities``,
+guest briefly, so use it on an animated screen (title/login).
+Each dump uses a short-lived QMP connection (released between
+dumps, like the supervisor's own per-operation sessions) so a
+concurrent supervisor screendump is not starved; a dump that
+only fails transiently is retried with backoff instead of
+ending the overlay. The script only ever sends ``qmp_capabilities``,
 ``screendump``, and ``query-status``; it never quits or powers down
 the guest. Closing the window or Ctrl-C disconnects.
 
@@ -134,53 +137,48 @@ def format_stats_multiline(s, interval):
 
 
 def worker(args, stats_queue, stop):
+    # Short-lived QMP session per dump (connect -> qmp_capabilities ->
+    # screendump -> query-status -> disconnect), mirroring the
+    # supervisor's own per-operation pattern in src/supervisor.rs.
+    # QEMU's TCP QMP chardev serves one client at a time, so the old
+    # held-open connection starved every supervisor screendump/savevm/
+    # quit for its whole run (10 s greeting timeout or 15 s connect
+    # retry, then "not captured (QMP connect failed)"). Holding the
+    # slot only for the few ms a dump takes leaves it free between
+    # dumps; both sides' connect retries (15 s here, 15 s/10 s in the
+    # supervisor) are far longer than the other's hold time.
     out_dir = args.out.resolve()
-    client = None
     events = deque()
     previous = None
     frames_total = 0
     failures = 0
+    consecutive_failures = 0
     png_count = 0
     ppm_count = 0
     index = 0
+    status = "?"
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
-        client = QmpClient.connect(args.port)
-        client.execute("qmp_capabilities")
-    except (QMPError, OSError) as e:
-        stats_queue.put({"error": f"QMP connect/negotiate failed: {e}"})
+    except OSError as e:
+        stats_queue.put({"error": f"cannot create output dir: {e}"})
         return
     paths = [out_dir / "overlay-a.png", out_dir / "overlay-b.png"]
     planned = time.monotonic()
-    try:
-        while not stop.is_set():
-            now = time.monotonic()
-            if planned > now:
-                if stop.wait(timeout=min(planned - now, 0.25)):
-                    break
-                continue
-            dump_start = time.monotonic()
-            try:
-                path, fmt = screendump_frame(client, paths[index % 2])
-                digest = hashlib.sha256(path.read_bytes()).hexdigest()
-            except (QMPError, OSError) as e:
-                failures += 1
-                stats_queue.put({"error": f"screendump failed: {e}"})
+    while not stop.is_set():
+        now = time.monotonic()
+        if planned > now:
+            if stop.wait(timeout=min(planned - now, 0.25)):
                 break
-            dump_end = time.monotonic()
-            if fmt == "png":
-                png_count += 1
-            else:
-                ppm_count += 1
-            changed = previous is not None and digest != previous
-            previous = digest
-            events.append(
-                FrameEvent(dump_end, digest, changed,
-                           dump_end - dump_start, fmt)
-            )
-            prune(events, dump_end, args.window_seconds)
-            frames_total += 1
-            index += 1
+            continue
+        client = None
+        try:
+            client = QmpClient.connect(args.port)
+            client.execute("qmp_capabilities")
+            # Keep dump duration comparable to the old held-connection
+            # figure (screendump + hash), excluding connect overhead.
+            dump_start = time.monotonic()
+            path, fmt = screendump_frame(client, paths[index % 2])
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
             try:
                 status_obj = client.execute("query-status")
                 status = (
@@ -190,19 +188,61 @@ def worker(args, stats_queue, stop):
                 )
             except QMPError:
                 status = "?"
+        except (QMPError, OSError) as e:
+            # Transient contention (e.g. the supervisor holds QMP for
+            # one dump) must not kill monitoring: count it, report
+            # rising failures via a normal stats update, back off
+            # (stop-aware via the planned-time wait above), and retry.
+            # Only a sustained outage is fatal, preserving the old
+            # error path for GUIs/console.
+            failures += 1
+            consecutive_failures += 1
+            if consecutive_failures >= 5:
+                stats_queue.put(
+                    {"error": f"screendump failed "
+                              f"({consecutive_failures}x): {e}"}
+                )
+                break
             stats_queue.put(
                 estimate(
-                    events, dump_end, status=status,
+                    events, time.monotonic(), status=status,
                     frames_total=frames_total, failures=failures,
                     png_count=png_count, ppm_count=ppm_count,
                 )
             )
-            planned += args.interval
-            if planned < time.monotonic():
-                planned = time.monotonic()
-    finally:
-        if client is not None:
-            client.close()
+            delay = min(0.5 * 2 ** (consecutive_failures - 1), 4.0)
+            planned = time.monotonic() + delay
+            continue
+        finally:
+            if client is not None:
+                client.close()
+        consecutive_failures = 0
+        dump_end = time.monotonic()
+        if fmt == "png":
+            png_count += 1
+        else:
+            ppm_count += 1
+        changed = previous is not None and digest != previous
+        previous = digest
+        events.append(
+            FrameEvent(dump_end, digest, changed,
+                       dump_end - dump_start, fmt)
+        )
+        prune(events, dump_end, args.window_seconds)
+        frames_total += 1
+        index += 1
+        stats_queue.put(
+            estimate(
+                events, dump_end, status=status,
+                frames_total=frames_total, failures=failures,
+                png_count=png_count, ppm_count=ppm_count,
+            )
+        )
+        # Start-to-start schedule; if the dump overran its slot,
+        # restart from now instead of bursting to catch up.
+        planned += args.interval
+        if planned < time.monotonic():
+            planned = time.monotonic()
 
 
 def run_console(args, stats_queue, stop):
@@ -566,6 +606,7 @@ def run_integrated(args, stats_queue, stop):
         "hwnd": None, "title0": None, "title_hwnd": None, "rect": None,
         "latest": None, "history": [], "last_frames": -1,
         "closed": False, "polls": 0, "last_find": 0.0,
+        "drawn": None, "last_title": None,
     }
 
     def apply_click_through():
@@ -836,11 +877,18 @@ def run_integrated(args, stats_queue, stop):
                         )
                         state["history"] = state["history"][-120:]
                         if state["hwnd"] and latest["ready"]:
-                            set_window_title(
-                                state["hwnd"],
+                            title_text = (
                                 f"QEMU — FPS~{latest['changed_rate']:.1f} "
-                                "(sampled, Zero Sail)",
+                                "(sampled, Zero Sail)"
                             )
+                            # SetWindowTextW makes SDL redraw its
+                            # title bar; skip when the displayed
+                            # (1-decimal) value is unchanged.
+                            if title_text != state["last_title"]:
+                                state["last_title"] = title_text
+                                set_window_title(
+                                    state["hwnd"], title_text,
+                                )
             rect = track()
             if rect:
                 width, height = rect[2] - rect[0], rect[3] - rect[1]
@@ -854,7 +902,22 @@ def run_integrated(args, stats_queue, stop):
                 height = root.winfo_height()
                 if width <= 1 or height <= 1:
                     width, height = 420, 320
-            draw(width, height, state["latest"])
+            # poll() runs at ~8 Hz but samples arrive at 1/interval
+            # (2-4 Hz): redraw only when the stats token or the size
+            # changed. A pure move needs no redraw (the canvas
+            # content moves with the window). Saves ~half to ~3/4
+            # of the delete-all/recreate canvas work per second.
+            latest = state["latest"]
+            if latest is None:
+                token = None
+            elif "error" in latest:
+                token = latest["error"]
+            else:
+                token = latest.get("frames_total")
+            drawn_key = (width, height, token)
+            if drawn_key != state["drawn"]:
+                state["drawn"] = drawn_key
+                draw(width, height, latest)
         except Exception:
             traceback.print_exc()
         finally:
