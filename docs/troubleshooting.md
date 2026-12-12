@@ -187,7 +187,18 @@ evidence is not restated — see
   `tcbxa/tcbxs/xstdata` does not fix it; tcbx absence ruled out.
   Next: identify the null callback slot Houdini 12 calls through the
   A9 libnb v4 mediator / A9 ART runtime callbacks, and/or mediate
-  with A12 libnb — **verdict TODO**.
+  with A12 libnb — **verdict TODO** — **updated same day:** ELF
+  analysis pinpointed unchecked `dlsym(RTLD_DEFAULT,
+  "__loader_shared_globals")` + `call eax` sites inside libhoudini
+  (symbol absent from A9's linker). P1 diagnostic (one site patched
+  `call eax`→`xor eax,eax`) live-tested: crash **unchanged**
+  (fault 0x0, eip 0x0) → sibling site or second mechanism.
+  P1-all (all six sites) and P3 (shim `libx.so` exporting
+  `__loader_shared_globals` → zeroed buffer) built, pending live
+  verdicts (**TODO**: fault 0x420 relocates = theory confirmed).
+  Bliss 12 has no libnb (direct-load era); post-boot bind-mounts
+  cannot reach zygote (`CLONE_NEWNS`) — pre-zygote initrd binds are
+  the feasible placement channel for shim/direct variants.
 - **See also:** README Android-x86 post-disclaimer stall (Transplant 2).
 
 ## Diagnostic tooling pointers

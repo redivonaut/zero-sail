@@ -191,6 +191,16 @@ but the title never rendered.)
   move VA; `--smp 2` ruled out. Title-load death is now observed with
   two signatures (bad_alloc **and** libhoudini SEGV_ACCERR) at the
   same wall.
+- **Low-RAM cmdline experiment (2026-12-11, R4c) — FAILED / ruled out.**
+  `androidboot.debug.force_low_ram=true` + `androidboot.ro.config.low_ram=true`
+  reach the guest only as `ro.boot.*` props (init mapping), which no
+  A12 reader consults (`ro.config.low_ram` stayed build.prop `false`;
+  AMS/ART read the unprefixed props once at zygote preload). Run
+  (`images/fgo-test-R4c-lowram2/`) downloaded the current 1.37 GB set
+  (server asset version had rolled to a new directory) then died at
+  title load 21:02:20: UnityGfxDeviceW SIGTRAP abort (OOM path),
+  VmSize late3 3,993,708 kB (3.81 GiB). VA wall unchanged; remaining
+  channels are build.prop/initrd prop injection (see troubleshooting).
 
 The arm64 bundle on this guest installs, then crashes instantly
 (SIGSEGV `0xdead0000` in UnityMain).
