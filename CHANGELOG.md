@@ -62,6 +62,33 @@ installer) is planned but undecided; see
     + UI reaction). `scripts/input-probe.ps1` synthesizes
     clicks/drags/keys at the SDL window with before/after
     pixel-diff verification.
+  - Experimental `--usb-tablet` flag (windowed only, default off;
+    2026-12-12): attaches `-device qemu-xhci -device usb-tablet` so
+    guest clicks arrive as real TouchEvents — Bliss maps the tablet
+    to `touch.deviceType = touchScreen` via its shipped `.idc`, and
+    FGO's battle UI ignores mouse-source input (live-proven
+    2026-12-12: a delivered BTN_MOUSE click on a dialog button did
+    nothing while an adb touch tap at the same coordinates worked).
+    Exists to test the classic `-display sdl` + tablet combination;
+    caveats recorded in README Phase 3 / user-guide (the
+    seamless-cursor-era tablet diagnostics dropped button events —
+    the upstream `grab-on-tablet` fix is not in QEMU 11.1.0 — and
+    live Bliss 15 testing with the tablet shape booted slowly
+    (~11 min vs ~5) and crashed in the drive phase). Unit-tested
+    (`args_usb_tablet_flag_adds_xhci_and_tablet_windowed_only`).
+  - Seamless mouse input — `scripts/mouse-bridge.ps1` (2026-12-12,
+    user-verified): the working input path for FGO's touch-only UI
+    (Unity reads `Input.touches`, ignores mouse-source `BTN_MOUSE`).
+    A `WH_MOUSE_LL` hook swallows in-window button events (QEMU
+    never grabs, cursor never warps), passes motion through, maps
+    client→guest px via `wm size`, and injects `adb input tap`; a
+    synthetic Alt keypress + `SetForegroundWindow` re-creates
+    click-to-focus (in-window clicks only, skipped when already
+    focused) — no Ctrl+Alt+G, no title-bar clicking. Verdict +
+    usage: [user-guide](docs/user-guide.md), troubleshooting.
+  - `scripts/parse-anim.py`: SurfaceFlinger `--latency` ring →
+    attack-animation frame intervals + FPS; the metric behind the
+    7–13 FPS combat-animation finding.
 
 - **Snapshot flags**
   - `--snapshot-after-boot <tag>` and `--loadvm <tag>`: internal
@@ -226,6 +253,14 @@ installer) is planned but undecided; see
   (`args_respect_sdl_grab_off`,
   `args_vga_gl_windowed_no_grab_is_plain_gl_shape`),
   `plan --window --no-grab` verified.
+- **input-probe.ps1 coordinate + window-match fix (2026-12-12):**
+  mouse moves now use `SetCursorPos` (raw screen coordinates)
+  instead of SendInput ABSOLUTE normalization — on multi-monitor
+  hosts the 0-65535 range maps to the primary monitor, not the
+  virtual screen, so every click landed at the wrong screen
+  position (live-verified: target (896,492) hit (1264,478));
+  window matching is now `StartsWith` (title prefix), not
+  substring.
 - **RAM guardrail commit-aware (Windows, 2026-12-12):** the
   guard's warn/refuse verdict now runs on commit headroom
   (`GlobalMemoryStatusEx` `ullAvailPageFile` via raw FFI, no new

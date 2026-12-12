@@ -52,8 +52,8 @@ Not a finished product; see the rank scale below.
 - [x] **Phase 2b — Android boot** (`boot-android`; `scripts/prepare-android.py`): Android-x86 9.0-r2 reaches `sys.boot_completed=1` over adb — **Rank S**.
       Key findings: `-cpu` must stay `qemu64` (`host`/`max` trip WHPX XSAVE bug); NIC/policy-routing workaround: serial-console socket + static 10.0.2.15 + adbd on TCP 5555.
 - [x] **Phase 3 — display + input**: SDL `--window` plus headless QMP screendumps/adb `input`; headless GL devices use `-display egl-headless,gl=on` automatically (`97cc990`), with an automatic loopback VNC/RFB screendump fallback when QMP returns `no surface` (`5269df8`, `--vnc-port`, automatic QMP port +1) — interactive VNC display remains not implemented.
-      **Windowed input (2026-12-12):** the classic `-display sdl` click-to-grab shape with the default relative PS/2 mouse — the first click in the window grabs the pointer, Ctrl+Alt+G releases, and Android classifies the mouse as a mouse, so clicks are taps (live-verified on Bliss 15: `BTN_MOUSE` in the guest + UI reaction). Both seamless-cursor variants are broken in QEMU 11.1/11.2 Windows builds and were removed: the `usb-tablet` soft-grab drops button events for absolute devices (SDL #5301 family), and `show-cursor=on` + click-to-grab kills button delivery too — `--no-grab` is now a deprecated no-op. `scripts/input-probe.ps1` synthesizes clicks/drags/keys at the window with pixel-diff verification; see [troubleshooting](docs/troubleshooting.md).
-- Supervisor hardening (2026-12-11): phase-aware early-exit when the game main pid disappears after first foreground (`001b395`), and a host RAM guardrail — warn-only by default, `--ram-guard-gb N` refuses spawn below guest + N GiB available (`4835b42`). (2026-12-12: commit-aware on Windows — the verdict runs on commit headroom via `GlobalMemoryStatusEx`, the ceiling `cannot set up guest memory 'pc.ram'` actually hits; physical-RAM pressure alone is a pagefile-backed paging NOTE, so a large pagefile lets guests spawn beside RAM-heavy host processes.)
+      **Windowed input (2026-12-12):** the classic `-display sdl` click-to-grab shape with the default relative PS/2 mouse — the first click in the window grabs the pointer, Ctrl+Alt+G releases, and Android classifies the mouse as a mouse, so clicks are taps (live-verified on Bliss 15: `BTN_MOUSE` in the guest + UI reaction). Both seamless-cursor variants are broken in QEMU 11.1/11.2 Windows builds and were removed: the `usb-tablet` soft-grab drops button events for absolute devices (SDL #5301 family), and `show-cursor=on` + click-to-grab kills button delivery too — `--no-grab` is now a deprecated no-op. An **experimental `--usb-tablet` flag** (windowed only, default off) re-adds a tablet as `-device qemu-xhci -device usb-tablet` so guest clicks arrive as real TouchEvents — Bliss maps the tablet to `touch.deviceType = touchScreen` via its shipped `.idc`, which FGO's battle UI requires (it ignores mouse-source input; live-proven 2026-12-12: a delivered `BTN_MOUSE` click on a dialog button did nothing while an adb touch tap at the same coordinates worked). Caveats from live testing on QEMU 11.1.0 Windows: the seamless-cursor-era tablet diagnostics dropped button events (the upstream `grab-on-tablet` fix is not in 11.1.0), the tablet shape booted slowly (~11 min vs ~5), and QEMU crashed in the drive phase — the flag exists to test the classic `-display sdl` + tablet combination, not as a proven fix. `scripts/input-probe.ps1` synthesizes clicks/drags/keys at the window with pixel-diff verification; see [troubleshooting](docs/troubleshooting.md).
+- Supervisor hardening (2026-12-11): phase-aware early-exit when the game main pid disappears after first foreground (`001b395`), and a host RAM guardrail — warn-only by default (guest + 4 GiB margin), `--ram-guard-gb N` refuses spawn below guest + N GiB (`4835b42`). (2026-12-12: commit-aware on Windows — the verdict runs on commit headroom via `GlobalMemoryStatusEx`, the ceiling `cannot set up guest memory 'pc.ram'` actually hits; physical-RAM pressure alone is a pagefile-backed paging NOTE, so a large pagefile — e.g. the reference host's 32 GiB `E:\pagefile.sys` — lets guests spawn beside RAM-heavy host processes.)
 - [x] **Phase 2c — persistent `/data`** (`DATA=/dev/sda1`): one-shot Alpine formatter guest creates MBR + ext4 on first use;
       later boots reuse the disk untouched, so apps/settings/downloads persist.
 - [ ] **Phase 4 — FGO investigation** (`fgo-test`): install the user-supplied
@@ -444,9 +444,11 @@ guests need.
 - Serial-root diagnostics exist only on Android-x86 9 (Bliss has no
   console shell); the core install/launch/drive flow works on all guests.
 - `scripts/input-probe.ps1` — host-side window-input probe (PowerShell
-  5.1): finds the QEMU SDL window by title, synthesizes clicks/drags/
-  keys, reports before/after pixel diffs; see the troubleshooting
-  entry "Clicks in the SDL window do not reach the guest".
+  5.1): finds the QEMU SDL window by title prefix, positions the
+  cursor via `SetCursorPos` (raw screen coordinates; exact on
+  multi-monitor hosts), synthesizes clicks/drags/keys, reports
+  before/after pixel diffs; see the troubleshooting entry "Clicks in
+  the SDL window do not reach the guest".
 
 </details>
 
@@ -544,6 +546,9 @@ python scripts/prepare-bliss.py            # Bliss 15.9.2 (Houdini bridge)
 python scripts/prepare-bliss.py --version 16  # Bliss 16.9.7 (ndk_translation)
 cargo run -- boot-android --guest bliss
 cargo run -- fgo-test --guest bliss --rounds 6 --window  # --window: interactive SDL window — first click in it grabs the pointer, Ctrl+Alt+G releases
+# Experimental touch path (windowed only): --usb-tablet attaches qemu-xhci +
+# usb-tablet so guest clicks arrive as TouchEvents (FGO's battle UI ignores
+# mouse-source input); default off — caveats in Status/Phase 3 above.
 # Bliss 16 under the default WHPX aborts (ndk_translation F16C check, see
 # Phase 4 results); the known-working form is TCG, which is slow, so allow
 # many rounds:

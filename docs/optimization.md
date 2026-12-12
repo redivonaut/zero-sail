@@ -288,9 +288,10 @@ cargo run --quiet -- boot-android --guest bliss16 --accel tcg --cpu max --memory
 The Phase 1/2 record above describes QEMU 11.1.0. A 2026-12-11
 research report ranked the next candidates for getting from the
 ~0.7 sampled FPS TCG baseline toward playable. None of the guest-tuple
-entries below (P1–P9) is adopted yet (P1 alone tested 2026-12-11,
-negative; the harness boot-speedup patch noted next is in tree,
-commit `f1b8c12`) — they are proposals to
+entries below (P1–P9) is adopted yet (P1 tested 2026-12-11, negative;
+P8 tested 2026-12-12 — battle-dwell parity at 30.57 FPS,
+attack-animation measurement pending; the harness boot-speedup patch
+noted next is in tree, commit `f1b8c12`) — they are proposals to
 test one variable at a time, in rank order, with the same
 single-variable discipline as Phase 1. Gain figures in the report
 are estimates unless a measurement is cited.

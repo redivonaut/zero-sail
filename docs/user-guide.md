@@ -15,6 +15,17 @@ progresses, **B** title renders, **D** login reached. Bliss 16 under
 TCG reached both Rank B and Rank D on 2026-12-11 (see
 [README Phase 4](../README.md#phase-4-results-so-far)).
 
+Every step below is also checked interactively by the first-run
+wizard **`zero-sail setup`** (QEMU/adb/HypervisorPlatform prereqs,
+the guest profile's files with an offer to run the prep script, your
+FGO splits, then the exact `fgo-test` command to run; `--guest` /
+`--apk-dir` / `--memory` / `--yes` make it non-interactive for CI).
+After a run, **`zero-sail checkpoint save|list|restore`** wraps the
+disk-file checkpoint convention (`images/checkpoints/<name>.qcow2` +
+sha256 records — not internal snapshots; `savevm` is
+WHPX-blocked). See the README [Packaging](../README.md#packaging)
+section and [packaging.md §3](packaging.md).
+
 ## 1. Install prerequisites
 
 ### QEMU
@@ -160,19 +171,62 @@ grabbed: the **first click inside the window** grabs the pointer
 later clicks are taps — Android classifies the emulated mouse as a
 mouse, where a click is a tap — and the pointer moves with the
 mouse. **Ctrl+Alt+G** releases the grab so the cursor returns to the
-desktop; clicking back in re-grabs. `--no-grab` used to select a
+desktop; clicking back in re-grab. `--no-grab` used to select a
 seamless-cursor shape; QEMU 11.1/11.2 Windows builds drop mouse
-button events in both of those modes, so the flag is now a
-deprecated no-op and every windowed run uses the click-to-grab
-shape (details and evidence:
+button events in both of those
+modes, so the flag is now a deprecated no-op and every windowed run
+uses the click-to-grab shape (details and evidence:
 [troubleshooting](troubleshooting.md)).
 
+**Experimental touch path — `--usb-tablet` (windowed only, default
+off).** Adds `-device qemu-xhci -device usb-tablet`: Bliss maps the
+tablet to `touch.deviceType = touchScreen` (its shipped `.idc`), so
+guest clicks arrive as real TouchEvents — which FGO's battle UI
+requires (it ignores mouse-source input; live-proven 2026-12-12: a
+delivered `BTN_MOUSE` click on a dialog button did nothing while an
+`adb input tap` at the same coordinates worked). Treat it as
+experimental, not a fix: on QEMU 11.1.0 Windows the
+seamless-cursor-era tablet diagnostics dropped mouse button events
+(the upstream `grab-on-tablet` fix is not in 11.1.0), and live Bliss
+15 testing with the tablet shape booted slowly (~11 min vs ~5) and
+crashed in the drive phase. The flag exists to test the classic
+`-display sdl` + tablet combination; the click-to-grab shape above
+remains the shipped path.
+
+**Seamless mouse input — `scripts/mouse-bridge.ps1` (the working
+touch path).** The `--usb-tablet` shape above is experimental and
+unreliable on QEMU 11.1.0 Windows; the input path that actually
+works for FGO is a host-side mouse bridge. Run it alongside a
+windowed guest whose adb is reachable:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\mouse-bridge.ps1 `
+    -TitlePattern qemu -AdbSerial 127.0.0.1:5555
+```
+
+A `WH_MOUSE_LL` hook swallows mouse button events inside the QEMU
+window — QEMU never grabs, the cursor never warps — passes motion
+through (aim freely), converts client pixels to guest pixels via
+`wm size`, and injects `adb input tap`, a real TouchEvent FGO's
+Unity UI accepts (it ignores mouse-source `BTN_MOUSE`). The bridge
+also re-creates click-to-focus (a synthetic Alt keypress unlocks
+the Windows foreground lock, then `SetForegroundWindow`; fired only
+for in-window clicks and skipped when the window is already
+focused), so clicking the game both focuses it and taps — no
+Ctrl+Alt+G, no title-bar clicking. User-verified 2026-12-12. See
+[troubleshooting](troubleshooting.md#clicks-in-the-sdl-window-do-not-reach-the-guest)
+for the button-drop evidence behind why this exists.
+
 `scripts/input-probe.ps1` automates the same path for testing: it
-finds the QEMU window by title, restores and focuses it,
-synthesizes `click`/`drag`/`key` actions at fractional client
-coordinates, and captures before/after client-area screenshots with
-pixel-diff percentages. Pair it with `adb shell getevent -l` in the
-guest to watch the events land:
+finds the QEMU window by title prefix (case-insensitive `StartsWith`),
+restores and focuses it, moves the cursor with `SetCursorPos` (raw
+screen coordinates — exact on every monitor; the old SendInput
+ABSOLUTE normalization mapped to the primary monitor on
+multi-monitor hosts and was removed 2026-12-12), synthesizes
+`click`/`drag`/`key` actions at fractional client coordinates
+(`px:` prefix for client pixels), and captures before/after
+client-area screenshots with pixel-diff percentages. Pair it with
+`adb shell getevent -l` in the guest to watch the events land:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\input-probe.ps1 `
@@ -278,7 +332,12 @@ across later cold boots of the same profile — unless you restore an
 earlier snapshot, which reverts the disk to the snapshot point
 (see [snapshots.md](snapshots.md#what-restore-does-to-the-disk)).
 If you want a post-download checkpoint, `--snapshot-before-shutdown`
-captures one at the end of a run.
+captures one at the end of a run. The host-side disk-file checkpoint
+convention (`images/checkpoints/<name>.qcow2` + sha256 + metadata
+record, the layout the 2026-12-11 checkpoints established) is
+wrapped by `zero-sail checkpoint save|list|restore` — see
+[snapshots.md](snapshots.md) and the README
+[Packaging](../README.md#packaging) section.
 
 ## See also
 

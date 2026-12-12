@@ -45,7 +45,9 @@ then `cargo run -- boot-android [--guest ...]` or
 | `scripts/prepare-android.py` | Android-x86 9.0-r2 ISO + kernel/initrd, plus the Houdini 9 sfs. |
 | `scripts/prepare-bliss.py` | Bliss 15.9.2 (default) / 16.9.7 (`--version 16`) ISO + kernel/initrd. |
 | `scripts/prepare-strace-guest.py` | In-guest strace/eu-stack tools + libs into `images/strace-guest/`. |
-| `scripts/input-probe.ps1` | Host-side window-input probe (PowerShell 5.1): finds the QEMU SDL window by title, synthesizes clicks/drags/keys via SendInput, verifies with before/after pixel diffs (see [troubleshooting.md](troubleshooting.md#clicks-in-the-sdl-window-do-not-reach-the-guest)). |
+| `scripts/input-probe.ps1` | Host-side window-input probe (PowerShell 5.1): finds the QEMU SDL window by title prefix, positions via `SetCursorPos` (exact on multi-monitor hosts), synthesizes clicks/drags/keys, verifies with before/after pixel diffs (see [troubleshooting.md](troubleshooting.md#clicks-in-the-sdl-window-do-not-reach-the-guest)). |
+| `scripts/mouse-bridge.ps1` | Seamless mouse→touch bridge (PowerShell 5.1): a `WH_MOUSE_LL` hook swallows in-window clicks (QEMU never grabs/warps), maps client→guest px via `wm size`, injects `adb input tap`, and re-creates click-to-focus (Alt + `SetForegroundWindow`). The working input path for FGO's touch-only UI (see [troubleshooting.md](troubleshooting.md#clicks-in-the-sdl-window-do-not-reach-the-guest)). |
+| `scripts/parse-anim.py` | Parses SurfaceFlinger `--latency` ring captures into attack-animation frame intervals + FPS (drops zeros/>1000 ms, stitches runs across files, chronological); the metric behind the 7–13 FPS combat-animation finding. |
 | `images/` | All generated/downloaded/user-supplied runtime files (gitignored, below). |
 | `target/` | Cargo build output (gitignored). |
 

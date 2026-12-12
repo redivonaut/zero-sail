@@ -312,6 +312,24 @@ deprecated no-op that prints a note).
 only grabs the pointer (it is not forwarded as a tap); Ctrl+Alt+G
 releases the grab. This is standard QEMU behavior, not a bug.
 
+**Resolution — seamless mouse for touch-only games
+(`scripts/mouse-bridge.ps1`).** FGO's Unity UI reads `Input.touches`
+and ignores mouse-source `BTN_MOUSE` (live-proven 2026-12-12: a
+delivered `BTN_MOUSE` click on a dialog button did nothing while an
+`adb input tap` at the same coordinates worked), so no correct
+mouse shape can drive it alone. The working path is a host-side
+bridge: a `WH_MOUSE_LL` hook **swallows** button events inside the
+QEMU client rect — QEMU never sees the click, never grabs, the
+cursor never warps — passes motion through (aim freely), maps
+client pixels to guest pixels via `wm size`, and injects
+`adb input tap`, a real TouchEvent the game accepts. It re-creates
+click-to-focus with a synthetic Alt keypress (unlocks the Windows
+foreground lock) + `SetForegroundWindow`, fired only for in-window
+clicks and skipped when already focused, so it never steals focus.
+User-verified 2026-12-12: taps land at true varied positions and the
+window focuses on click — no Ctrl+Alt+G, no title-bar clicking.
+Usage: [user-guide](user-guide.md).
+
 **Diagnosing a suspected input failure.** Three layers, cheapest
 first: (1) guest — `adb shell getevent -l` (needs `adb root` on
 Bliss) while clicking: motion without buttons points at the
@@ -344,11 +362,16 @@ pointers only, without re-explaining results:
   `smaps_rollup`) and `fgo-maps-<label>.txt` — at 45 s, each drive
   tap, and late rounds (needs adb root or a permissive guest).
 - **Window input probe:** `scripts/input-probe.ps1` (PowerShell
-  5.1) finds the QEMU window by title, restores/focuses it,
-  synthesizes `click`/`drag`/`key` actions at fractional client
-  coordinates via SendInput, and captures before/after client-area
-  screenshots with pixel-diff percentages (`-ListWindows` lists
-  candidate windows; `-NoScreenshots` skips capture). See
+  5.1) finds the QEMU window by title prefix (case-insensitive
+  `StartsWith`), restores/focuses it, positions the cursor with
+  `SetCursorPos` (raw screen coordinates — exact on every monitor;
+  the old SendInput ABSOLUTE normalization mapped to the primary
+  monitor on multi-monitor hosts, landing clicks at the wrong screen
+  position, and was removed 2026-12-12), synthesizes
+  `click`/`drag`/`key` actions at fractional client coordinates
+  (`px:` prefix for client pixels), and captures before/after
+  client-area screenshots with pixel-diff percentages (`-ListWindows`
+  lists candidate windows; `-NoScreenshots` skips capture). See
   [clicks do not reach the guest](#clicks-in-the-sdl-window-do-not-reach-the-guest).
 - **Serial gating:** the strace/PC/stall-snapshot diagnostics run
   only when the serial console shell answered (`serial_diag_sent`),

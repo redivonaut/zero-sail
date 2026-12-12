@@ -148,7 +148,10 @@ CRIWARE null-sample-rate failure. See
   screendumps and adb `input` taps are implemented, with an
   automatic loopback VNC/RFB screendump fallback (`5269df8`) when
   QMP returns `no surface` (egl-headless observability); interactive
-  VNC display is not implemented (README Phase 3).
+  VNC display is not implemented (README Phase 3). An experimental
+  `--usb-tablet` touch path (windowed only, default off) exists for
+  the battle UI's touch requirement — see [README Status/Phase 3](../README.md#status)
+  for its caveats.
 
 ## Is this affiliated with Aniplex or Delightworks?
 

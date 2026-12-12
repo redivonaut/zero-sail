@@ -23,9 +23,13 @@ CLI (src/main.rs)
 
 With no subcommand, `probe` runs. Subcommands: `probe [--json]`,
 `check-qemu`, `plan`, `smoke`, `boot-linux`, `boot-android`, `fgo-test`,
-`help`. Shared flags parsed by `parse_config_args` include `--accel`,
-`--memory`, `--smp`, `--cpu`, `--machine`, `--audio-device`, `--window`,
-`--loadvm`, `--snapshot-after-boot`, `--snapshot-before-shutdown`.
+`setup`, `checkpoint`, `help`. Shared flags parsed by
+`parse_config_args` include `--accel`, `--memory`, `--smp`, `--cpu`,
+`--machine`, `--audio-device`, `--window`, `--loadvm`,
+`--snapshot-after-boot`, `--snapshot-before-shutdown`, `--usb-tablet`
+(experimental touch path; windowed only — see below), and
+`--ram-guard-gb` (strict host-RAM guard; see the RAM guard note under
+[Data flow: `boot-android`](#data-flow-boot-android)).
 `boot-android`/`fgo-test` additionally select a guest profile with
 `--guest` and accept path/port overrides (`--kernel`, `--initrd`,
 `--cdrom`, `--disk`, `--serial-log`, `--serial-port`, `--adb-port`,
@@ -66,6 +70,12 @@ Every run subcommand defaults `accel` to this recommendation and lets
   serial setup below (gateway 10.0.2.2, DNS 10.0.2.3 in that same code).
 - Audio: `-audiodev none,id=snd0` (silent backend) plus `intel-hda` +
   `hda-duplex`, or `AC97`, or a named `--audio-device` value.
+- Experimental touch path: `-device qemu-xhci` + `-device usb-tablet`
+  when `usb_tablet` is set (`--usb-tablet`) and the display is
+  windowed — headless runs ignore the flag. Bliss maps the tablet to
+  `touch.deviceType = touchScreen` (shipped `.idc`) so guest clicks
+  arrive as TouchEvents; default off, experimental (caveats: README
+  Status/Phase 3, [user-guide](user-guide.md#driving-the-window-by-hand)).
 - `-loadvm <tag>` when restoring a snapshot; the two snapshot-*capture*
   hooks are supervisor-side and emit no QEMU argument (unit-tested).
 
@@ -103,17 +113,27 @@ Three channels, all in `supervisor.rs`:
 ## Data flow: `boot-android`
 
 1. `guest_profile()` picks kernel/initrd/ISO/data-disk paths (guests.md).
-2. `AndroidSession::spawn` validates kernel/initrd/CD-ROM exist, creates
+2. A host RAM guard check (`ram_guard_check`) runs before any side
+   effect — every spawning path (`smoke`, `boot-linux`, `boot-android`,
+   `fgo-test`) does this; `plan` never spawns, so it never refuses.
+   Warn-only by default (guest + 4 GiB margin); `--ram-guard-gb N`
+   makes it strict (a refusal creates no disk and spawns no QEMU). On
+   Windows the verdict runs on commit headroom (`GlobalMemoryStatusEx`
+   `ullAvailPageFile` — the pool QEMU's `-m` draws from, and the
+   ceiling `cannot set up guest memory 'pc.ram'` hits); physical-RAM
+   pressure alone is an advisory NOTE (guest RAM will be
+   pagefile-backed — paging slowdown, spawn still fine).
+3. `AndroidSession::spawn` validates kernel/initrd/CD-ROM exist, creates
    the 16G qcow2 data disk if absent (`ensure_qcow2` via `qemu-img`),
    and — for `--loadvm` — fails fast unless `qemu-img snapshot -l` lists
    the tag on that disk.
-3. If the kernel append contains `DATA=` and the disk has no ext
+4. If the kernel append contains `DATA=` and the disk has no ext
    superblock where the formatter puts it, the one-shot formatter runs
    (below); an already-formatted disk is reused untouched.
-4. QEMU spawns; serial link connects; the session polls
+5. QEMU spawns; serial link connects; the session polls
    `adb shell getprop sys.boot_completed` (first attempt ~15 s, then
    every 10 s) while pumping serial, until `=1`, QEMU exit, or timeout.
-5. On success: optional `--snapshot-after-boot` (after a 20 s settle),
+6. On success: optional `--snapshot-after-boot` (after a 20 s settle),
    a QMP screendump (default `images/android-boot.png`), a `/data`
    mount check, optional `--snapshot-before-shutdown`, then shutdown.
    PASS is exactly `sys.boot_completed=1` (Rank S in README terms).
