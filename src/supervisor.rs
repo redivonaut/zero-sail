@@ -2267,6 +2267,196 @@ fn fatal_game_signature_present(s: &AndroidSession, tombstone_baseline: &str) ->
     }
 }
 
+/// Consecutive drive/late presence polls that must show the game gone
+/// (see `GamePresenceTracker`) before the remaining rounds are skipped.
+/// At the drive/late cadence (post-tap waits of 20-30 s / 50+5 s plus
+/// per-round screendump/smaps/poll overhead) three polls span roughly
+/// 46-76 s of grace in the drive loop and 116-130 s in the late loop
+/// between the first and third missed poll, so a transient process
+/// restart that restores foreground within that window resets the
+/// count instead of triggering.
+const GAME_GONE_CONSECUTIVE_POLLS: u32 = 3;
+
+/// One drive/late presence observation, parsed host-side from the
+/// marked sections of `poll_game_presence`'s batched shell: every pid
+/// `pidof` returned, whether any focus/resumed-activity line named the
+/// game package, and whether `/proc/<tracked main pid>` still existed
+/// (`Some(true)`/`Some(false)`; `None` when no main pid was tracked at
+/// poll time or the proc section carried neither marker). `unknown`
+/// (adb timeout/failure, or a reply without the section markers) means
+/// no evidence either way: the tracker holds its state untouched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PresenceObs {
+    unknown: bool,
+    foreground_fgo: bool,
+    pids: Vec<u32>,
+    tracked_main_alive: Option<bool>,
+}
+
+impl PresenceObs {
+    fn unknown() -> Self {
+        Self {
+            unknown: true,
+            foreground_fgo: false,
+            pids: Vec::new(),
+            tracked_main_alive: None,
+        }
+    }
+}
+
+/// Pure parse of one `poll_game_presence` reply. A reply missing the
+/// ZS-PID-BEGIN marker is `unknown` (shell failure text); a reply with
+/// markers but empty sections is genuine no-pid/no-focus evidence.
+fn parse_presence_poll(out: &str) -> PresenceObs {
+    let mut pid_text = String::new();
+    let mut fg_text = String::new();
+    let mut proc_text = String::new();
+    // 0 = preamble (dropped), 1 = pidof, 2 = foreground, 3 = /proc test.
+    let mut section = 0;
+    let mut saw_marker = false;
+    for line in out.lines() {
+        match line.trim() {
+            "ZS-PID-BEGIN" => {
+                section = 1;
+                saw_marker = true;
+            }
+            "ZS-FG-BEGIN" => section = 2,
+            "ZS-PROC-BEGIN" => section = 3,
+            _ => {
+                let buf = match section {
+                    1 => &mut pid_text,
+                    2 => &mut fg_text,
+                    3 => &mut proc_text,
+                    _ => continue,
+                };
+                buf.push_str(line);
+                buf.push('\n');
+            }
+        }
+    }
+    if !saw_marker {
+        return PresenceObs::unknown();
+    }
+    PresenceObs {
+        unknown: false,
+        foreground_fgo: fg_text.contains("com.aniplex.fategrandorder"),
+        pids: pid_text
+            .split_whitespace()
+            .filter_map(|t| t.parse().ok())
+            .collect(),
+        tracked_main_alive: if proc_text.lines().any(|l| l.trim() == "ALIVE") {
+            Some(true)
+        } else if proc_text.lines().any(|l| l.trim() == "GONE") {
+            Some(false)
+        } else {
+            None
+        },
+    }
+}
+
+/// Poll the guest once for game-process presence: pidof (all pids, not
+/// just the first token `capture_smaps` keeps), the focus/resumed
+/// lines, and - when a main pid is already tracked - an existence test
+/// on `/proc/<tracked>`. One batched shell at a 15 s timeout; adb
+/// None/timeout reads as an `unknown` observation (never evidence of
+/// death). The tracked pid is a host-held `u32`, so interpolating it
+/// into the shell is safe.
+fn poll_game_presence(s: &AndroidSession, tracked_main: Option<u32>) -> PresenceObs {
+    let proc_test = match tracked_main {
+        Some(pid) => format!("; test -d /proc/{pid} && echo ALIVE || echo GONE"),
+        None => String::new(),
+    };
+    let out = s.adb_shell(
+        &format!(
+            "echo ZS-PID-BEGIN; pidof com.aniplex.fategrandorder; echo ZS-FG-BEGIN; dumpsys window windows 2>/dev/null | grep -iE 'mCurrentFocus|mFocusedApp'; dumpsys activity activities 2>/dev/null | grep -iE 'mResumedActivity|topResumedActivity' | head -3; echo ZS-PROC-BEGIN{proc_test}"
+        ),
+        Duration::from_secs(15),
+    );
+    match out {
+        Some(out) => parse_presence_poll(&out),
+        None => PresenceObs::unknown(),
+    }
+}
+
+/// Phase-aware gone-game tracker for the drive/late loops: a pure
+/// state machine over `PresenceObs` polls (unit-tested below). It
+/// remembers whether FGO was ever seen in the foreground and the main
+/// pid adopted at the first foreground observation (first pidof
+/// token). A poll counts as missing only when the foreground is not
+/// FGO *and* the tracked main pid is gone (absent from pidof or
+/// `/proc/<main>` gone - a surviving service pid alone, the R5/R6
+/// respawn pattern, therefore still counts as missing; with no main
+/// pid adopted yet, only a fully empty pidof counts). Three
+/// consecutive missing polls after a foreground sighting trigger the
+/// early exit (covers tombstone-less self-SIGKILL, e.g. the VirGL
+/// hang death, which `fatal_game_signature_present` cannot see).
+/// Deliberate non-goals: a hung-but-alive process (main pid present,
+/// foreground still FGO) never counts as missing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GamePresenceTracker {
+    seen_foreground_fgo: bool,
+    main_pid: Option<u32>,
+    missing_polls: u32,
+}
+
+impl GamePresenceTracker {
+    fn new(seen_foreground_fgo: bool) -> Self {
+        Self {
+            seen_foreground_fgo,
+            main_pid: None,
+            missing_polls: 0,
+        }
+    }
+
+    /// Feed one poll; returns true once the game is gone for
+    /// `GAME_GONE_CONSECUTIVE_POLLS` consecutive polls after having
+    /// been seen in the foreground. Unknown polls hold all state.
+    fn observe(&mut self, obs: &PresenceObs) -> bool {
+        if obs.unknown {
+            return false;
+        }
+        if obs.foreground_fgo {
+            self.seen_foreground_fgo = true;
+            // Adopt the main pid (first pidof token) at a foreground
+            // observation; on a restart-under-foreground (tracked pid
+            // gone, a different first token present) re-adopt the
+            // replacement instead of tracking the dead pid forever.
+            if let Some(first) = obs.pids.first().copied() {
+                let adopt = match self.main_pid {
+                    None => true,
+                    Some(m) => m != first && obs.tracked_main_alive == Some(false),
+                };
+                if adopt {
+                    self.main_pid = Some(first);
+                }
+            }
+            // Foreground FGO is strong alive evidence: reset. (A
+            // foreground sighting with an empty pidof is contradictory
+            // guest state; the next poll's foreground flip, if any,
+            // starts counting from here.)
+            self.missing_polls = 0;
+            return false;
+        }
+        if !self.seen_foreground_fgo {
+            // Launch transition / never-foreground: pidof-empty here
+            // is the deliberate false positive the hard-fatal poll
+            // already ignores, so never count it.
+            self.missing_polls = 0;
+            return false;
+        }
+        let main_missing = match self.main_pid {
+            Some(m) => !obs.pids.contains(&m) || obs.tracked_main_alive == Some(false),
+            None => obs.pids.is_empty(),
+        };
+        if main_missing {
+            self.missing_polls += 1;
+        } else {
+            self.missing_polls = 0;
+        }
+        self.missing_polls >= GAME_GONE_CONSECUTIVE_POLLS
+    }
+}
+
 /// Capture /proc/<pid> memory evidence (status Vm* lines + smaps_rollup +
 /// full maps) via adb into fgo-smaps-<label>.txt / fgo-maps-<label>.txt next
 /// to the screendumps; returns a one-line summary for the step log.
@@ -3208,6 +3398,31 @@ pub fn run_fgo_test(
     // taps/waits on a dead game. Applies identically to --skip-install
     // resumed sessions shepherded through these same loops.
     let mut fatal_early_exit = false;
+    // Phase-aware gone-game tracking for the drive/late loops (see
+    // `GamePresenceTracker`): seeds seen-foreground from the launch
+    // poll + 20 s focus query above, then adopts the main pid at this
+    // seed poll. The seed adoption is foreground-ungated on purpose:
+    // this is the first loop-epoch poll with a pidof capture (earlier
+    // foreground sightings predate loop tracking and carried no pid),
+    // and a wrong-token adoption can only make the tracker inert
+    // (fail-safe), never trigger on its own - triggering additionally
+    // requires that token to vanish from pidof while the foreground
+    // is not FGO for 3 consecutive polls. The seed observe() itself
+    // can never trigger (one poll).
+    // Applies identically to --skip-install resumes shepherded through
+    // these loops: a restored foreground sighting adopts the restored
+    // session's live main pid here.
+    let mut presence =
+        GamePresenceTracker::new(fgo_foreground || focus.contains("com.aniplex.fategrandorder"));
+    let seed_obs = poll_game_presence(&s, presence.main_pid);
+    if presence.main_pid.is_none() {
+        presence.main_pid = seed_obs.pids.first().copied();
+    }
+    let _ = presence.observe(&seed_obs);
+    s.steps.push(format!(
+        "game presence seed: seen_foreground_fgo={} main_pid={:?} pids={:?}",
+        presence.seen_foreground_fgo, presence.main_pid, seed_obs.pids
+    ));
     for (i, (fx, fy, wait, label)) in drive_taps.iter().enumerate() {
         tap(&mut s, *fx, *fy);
         s.steps
@@ -3220,6 +3435,21 @@ pub fn run_fgo_test(
             s.steps.push(
                 "early exit: fatal game signature detected; skipping remaining rounds".to_string(),
             );
+            fatal_early_exit = true;
+            break;
+        }
+        // Tombstone-less death (e.g. self-SIGKILL after a VirGL hang):
+        // the hard-fatal poll above stays silent, so also feed this
+        // round's presence poll to the gone-game tracker. Precedence:
+        // hard-fatal first (checked above), presence second; either
+        // way `fatal_early_exit` skips the late loop and snapshot2 and
+        // falls through to the final dump/classification.
+        let presence_obs = poll_game_presence(&s, presence.main_pid);
+        if presence.observe(&presence_obs) {
+            s.steps.push(format!(
+                "early exit: game process gone after foreground (main pid {:?} missing, foreground not FGO, {} consecutive polls); skipping remaining rounds",
+                presence.main_pid, presence.missing_polls
+            ));
             fatal_early_exit = true;
             break;
         }
@@ -3255,6 +3485,19 @@ pub fn run_fgo_test(
             s.steps.push(
                 "early exit: fatal game signature detected; skipping remaining rounds".to_string(),
             );
+            fatal_early_exit = true;
+            break;
+        }
+        // Same presence check as the drive loop (shared tracker state
+        // carries across the phase boundary, so misses accumulated in
+        // late drive rounds count here): hard-fatal first, presence
+        // second, either skips the remaining late rounds.
+        let presence_obs = poll_game_presence(&s, presence.main_pid);
+        if presence.observe(&presence_obs) {
+            s.steps.push(format!(
+                "early exit: game process gone after foreground (main pid {:?} missing, foreground not FGO, {} consecutive polls); skipping remaining rounds",
+                presence.main_pid, presence.missing_polls
+            ));
             fatal_early_exit = true;
             break;
         }
@@ -3845,5 +4088,146 @@ mod tests {
             ""
         ));
         assert!(!has_new_tombstone("", baseline));
+    }
+
+    fn presence_obs(
+        foreground_fgo: bool,
+        pids: &[u32],
+        tracked_main_alive: Option<bool>,
+    ) -> super::PresenceObs {
+        super::PresenceObs {
+            unknown: false,
+            foreground_fgo,
+            pids: pids.to_vec(),
+            tracked_main_alive,
+        }
+    }
+
+    #[test]
+    fn presence_pre_foreground_empties_never_trigger() {
+        use super::GamePresenceTracker;
+        let mut t = GamePresenceTracker::new(false);
+        // Launch transition: pidof empty and no foreground yet must
+        // never count, however many polls pass.
+        for _ in 0..5 {
+            assert!(!t.observe(&presence_obs(false, &[], None)));
+        }
+        assert!(!t.seen_foreground_fgo);
+        assert_eq!(t.missing_polls, 0);
+        assert_eq!(t.main_pid, None);
+    }
+
+    #[test]
+    fn presence_gone_after_foreground_triggers_at_third_poll() {
+        use super::GamePresenceTracker;
+        let mut t = GamePresenceTracker::new(false);
+        // First foreground observation adopts the main pid (first token).
+        assert!(!t.observe(&presence_obs(true, &[100], None)));
+        assert!(t.seen_foreground_fgo);
+        assert_eq!(t.main_pid, Some(100));
+        // Tombstone-less death: foreground flips away, pidof empties.
+        assert!(!t.observe(&presence_obs(false, &[], Some(false))));
+        assert!(!t.observe(&presence_obs(false, &[], Some(false))));
+        assert!(t.observe(&presence_obs(false, &[], Some(false))));
+        assert_eq!(t.missing_polls, 3);
+    }
+
+    #[test]
+    fn presence_service_pid_only_after_main_death_triggers() {
+        use super::GamePresenceTracker;
+        let mut t = GamePresenceTracker::new(false);
+        assert!(!t.observe(&presence_obs(true, &[100, 4244], None)));
+        assert_eq!(t.main_pid, Some(100));
+        // R5/R6 pattern: main 100 dead, service 4244 respawns/remains,
+        // so pidof is never empty - the tracked-main check still fires.
+        for _ in 0..2 {
+            assert!(!t.observe(&presence_obs(false, &[4244], Some(false))));
+        }
+        assert!(t.observe(&presence_obs(false, &[4244], Some(false))));
+    }
+
+    #[test]
+    fn presence_restart_flap_resets_and_readopts() {
+        use super::GamePresenceTracker;
+        let mut t = GamePresenceTracker::new(false);
+        assert!(!t.observe(&presence_obs(true, &[100], None)));
+        assert!(!t.observe(&presence_obs(false, &[], Some(false))));
+        assert!(!t.observe(&presence_obs(false, &[], Some(false))));
+        // System relaunches the activity under a new pid inside the
+        // grace window: foreground returns, old /proc is gone, new
+        // first token is adopted and the miss count resets.
+        assert!(!t.observe(&presence_obs(true, &[200], Some(false))));
+        assert_eq!(t.main_pid, Some(200));
+        assert_eq!(t.missing_polls, 0);
+        // Two further misses are below the trigger threshold again.
+        assert!(!t.observe(&presence_obs(false, &[], Some(false))));
+        assert!(!t.observe(&presence_obs(false, &[], Some(false))));
+    }
+
+    #[test]
+    fn presence_backgrounded_alive_main_never_triggers() {
+        use super::GamePresenceTracker;
+        let mut t = GamePresenceTracker::new(false);
+        assert!(!t.observe(&presence_obs(true, &[100], None)));
+        // Foreground elsewhere (dialog/home) but the tracked main pid
+        // is alive: not missing, however long it lasts.
+        for _ in 0..5 {
+            assert!(!t.observe(&presence_obs(false, &[100, 4244], Some(true))));
+        }
+        assert_eq!(t.missing_polls, 0);
+    }
+
+    #[test]
+    fn presence_unknown_poll_holds_counter() {
+        use super::GamePresenceTracker;
+        let mut t = GamePresenceTracker::new(false);
+        assert!(!t.observe(&presence_obs(true, &[100], None)));
+        assert!(!t.observe(&presence_obs(false, &[], Some(false))));
+        assert!(!t.observe(&presence_obs(false, &[], Some(false))));
+        // adb hiccup: no evidence either way, counter neither resets
+        // nor advances, and it can never trigger by itself.
+        assert!(!t.observe(&super::PresenceObs::unknown()));
+        assert_eq!(t.missing_polls, 2);
+        assert!(t.observe(&presence_obs(false, &[], Some(false))));
+    }
+
+    #[test]
+    fn presence_unadopted_main_requires_empty_pidof() {
+        use super::GamePresenceTracker;
+        // Seeded seen-foreground (e.g. from the 20 s focus query) but
+        // no main pid ever adopted: a service-only pidof is inert
+        // (fail-safe to the old no-early-exit behavior)...
+        let mut t = GamePresenceTracker::new(true);
+        for _ in 0..4 {
+            assert!(!t.observe(&presence_obs(false, &[4244], None)));
+        }
+        assert_eq!(t.missing_polls, 0);
+        // ...while a fully empty pidof still counts toward the exit.
+        let mut t = GamePresenceTracker::new(true);
+        assert!(!t.observe(&presence_obs(false, &[], None)));
+        assert!(!t.observe(&presence_obs(false, &[], None)));
+        assert!(t.observe(&presence_obs(false, &[], None)));
+    }
+
+    #[test]
+    fn parse_presence_poll_sections() {
+        use super::parse_presence_poll;
+        let alive = parse_presence_poll(
+            "ZS-PID-BEGIN\n4244 100\nZS-FG-BEGIN\n  topResumedActivity=ActivityRecord{abc u0 com.aniplex.fategrandorder/jp.delightworks.Fgo.player.AndroidPlugin t1}\nZS-PROC-BEGIN\nALIVE\n",
+        );
+        assert!(!alive.unknown);
+        assert!(alive.foreground_fgo);
+        assert_eq!(alive.pids, vec![4244, 100]);
+        assert_eq!(alive.tracked_main_alive, Some(true));
+        let gone = parse_presence_poll(
+            "ZS-PID-BEGIN\nZS-FG-BEGIN\n  mCurrentFocus=Window{def u0 com.android.launcher3/.Launcher}\nZS-PROC-BEGIN\nGONE\n",
+        );
+        assert!(!gone.unknown);
+        assert!(!gone.foreground_fgo);
+        assert!(gone.pids.is_empty());
+        assert_eq!(gone.tracked_main_alive, Some(false));
+        // Shell-failure text without markers is unknown, not evidence.
+        assert!(parse_presence_poll("error: device offline").unknown);
+        assert!(parse_presence_poll("").unknown);
     }
 }
