@@ -100,6 +100,10 @@ USAGE:
                              only; supervisor-side, no QEMU arg). `--launch-unity-extra ARGS`
                              replaces the monkey launch with `am start ... -e unity \"ARGS\"`
                              (ignored with `--skip-install`, which never relaunches).
+                             `--ram-guard-gb N` (all spawning subcommands; supervisor-side):
+                             refuse to spawn when host available RAM < guest `--memory` + N GiB.
+                             Default off: warn-only when available < guest + 4 GiB (spawn
+                             continues). `plan` never spawns, so it never refuses.
   zero-sail help               This text
 
 With no subcommand, `probe` runs.
@@ -123,7 +127,10 @@ With no subcommand, `probe` runs.
 /// `QemuConfig::no_reinstall`), `--setprop KEY=VALUE` (repeatable;
 /// `fgo-test` pre-launch props; see `QemuConfig::setprops`), and
 /// `--launch-unity-extra ARGS` (`fgo-test` launch replacement; see
-/// `QemuConfig::launch_unity_extra`).
+/// `QemuConfig::launch_unity_extra`), and `--ram-guard-gb N` (GiB;
+/// strict host-RAM guard — refuse spawn below guest `--memory` + N GiB;
+/// unset stays warn-only with a 4 GiB margin; see
+/// `QemuConfig::ram_guard_gb`).
 /// Scanning starts at `args[1]` (`args[0]` is the subcommand); value flags
 /// consume the following arg, and a missing or unparseable numeric value
 /// leaves the current setting unchanged. Unknown flags are ignored
@@ -257,6 +264,19 @@ fn parse_config_args(args: &[String], mut cfg: QemuConfig) -> QemuConfig {
                 // only, emits no QEMU arg.
                 if let Some(v) = next {
                     cfg.launch_unity_extra = Some(v.clone());
+                }
+                i += 1;
+            }
+            "--ram-guard-gb" => {
+                // Strict host-RAM guard margin in GiB (see
+                // QemuConfig::ram_guard_gb): supervisor-side only, emits
+                // no QEMU arg. Unparseable/missing leaves it unchanged
+                // (warn-only default), like --memory/--smp above. `0` is
+                // meaningful: refuse when available RAM < guest alone.
+                if let Some(v) = next {
+                    if let Ok(n) = v.parse::<u64>() {
+                        cfg.ram_guard_gb = Some(n);
+                    }
                 }
                 i += 1;
             }
@@ -898,5 +918,39 @@ mod tests {
             let cfg = parse_config_args(&a, QemuConfig::default());
             assert_eq!(cfg.vnc_port, None, "argv: {a:?}");
         }
+    }
+
+    #[test]
+    fn ram_guard_gb_parses_and_defaults() {
+        // Default off (warn-only).
+        let cfg = parse_config_args(&argv(&["smoke"]), QemuConfig::default());
+        assert_eq!(cfg.ram_guard_gb, None);
+        // Valid values, including 0 (strict: available must cover guest alone).
+        for (v, expected) in [("4", Some(4)), ("0", Some(0)), ("1000000", Some(1000000))] {
+            let cfg = parse_config_args(
+                &argv(&["smoke", "--ram-guard-gb", v]),
+                QemuConfig::default(),
+            );
+            assert_eq!(cfg.ram_guard_gb, expected, "--ram-guard-gb {v}");
+        }
+        // Missing/unparseable/negative values leave it unset (no exit),
+        // like the other numeric value flags.
+        for a in [
+            argv(&["smoke", "--ram-guard-gb"]),
+            argv(&["smoke", "--ram-guard-gb", "abc"]),
+            argv(&["smoke", "--ram-guard-gb", "-1"]),
+            argv(&["smoke", "--ram-guard-gb", "4.5"]),
+        ] {
+            let cfg = parse_config_args(&a, QemuConfig::default());
+            assert_eq!(cfg.ram_guard_gb, None, "argv: {a:?}");
+        }
+        // Position-independent and shared across subcommands (plan parses
+        // it too, but never spawns so it never refuses).
+        let cfg = parse_config_args(
+            &argv(&["plan", "--memory", "8192", "--ram-guard-gb", "8"]),
+            QemuConfig::default(),
+        );
+        assert_eq!(cfg.ram_guard_gb, Some(8));
+        assert_eq!(cfg.memory_mb, 8192);
     }
 }

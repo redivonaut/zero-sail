@@ -201,6 +201,15 @@ pub struct QemuConfig {
     /// Ignored (with a step note) under `skip_install`: resume never
     /// relaunches. Supervisor-side only: never emits a QEMU arg.
     pub launch_unity_extra: Option<String>,
+    /// Host-RAM guardrail margin in GiB (`--ram-guard-gb N`): when set,
+    /// spawn is REFUSED if host available RAM < guest `memory_mb` + N GiB.
+    /// None (default) is warn-only: spawn proceeds but a WARNING step is
+    /// logged when available RAM < guest + `DEFAULT_RAM_GUARD_MARGIN_MB`
+    /// (4 GiB). Supervisor-side only: never emits a QEMU arg. The guard
+    /// reads sysinfo `available_memory` at spawn time (see
+    /// `ram_guard_check`); `--ram-guard-gb 0` refuses only when available
+    /// RAM cannot cover the guest itself.
+    pub ram_guard_gb: Option<u64>,
 }
 
 impl Default for QemuConfig {
@@ -234,6 +243,7 @@ impl Default for QemuConfig {
             no_reinstall: false,
             setprops: Vec::new(),
             launch_unity_extra: None,
+            ram_guard_gb: None,
         }
     }
 }
@@ -590,12 +600,154 @@ fn configure_qemu_stdio(cmd: &mut Command) {
 #[cfg(not(windows))]
 fn configure_qemu_stdio(_cmd: &mut Command) {}
 
+/// Default host-RAM guard margin in MiB for the warn-only mode
+/// (`ram_guard_gb == None`): warn when available RAM drops below
+/// guest + this margin. 4 GiB leaves headroom for other host
+/// applications (e.g. a concurrently running game on a 32 GiB host
+/// launching an 8192 MiB guest) without ever refusing a spawn.
+pub const DEFAULT_RAM_GUARD_MARGIN_MB: u64 = 4096;
+
+/// Host physical RAM snapshot for the RAM guard, in MiB. Gathered by
+/// `host_ram` from sysinfo (which reports bytes); tests construct it
+/// directly so the guard logic needs no sysinfo mock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostRam {
+    /// Total physical RAM in MiB.
+    pub total_mb: u64,
+    /// Available physical RAM in MiB (sysinfo `available_memory`:
+    /// memory immediately reusable without writing to disk — on
+    /// Windows the standby+free+zero lists, so cached/standby pages
+    /// do not masquerade as pressure).
+    pub available_mb: u64,
+}
+
+/// Verdict of the pure RAM-guard predicate (`ram_guard_verdict`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RamGuardVerdict {
+    /// Available RAM covers guest + margin.
+    Ok,
+    /// Available RAM is below guest + margin but spawn is not strict
+    /// (warn-only default): log a WARNING step and continue.
+    Warn,
+    /// Available RAM is below guest + margin and strict mode is on
+    /// (`--ram-guard-gb` was given): refuse the spawn.
+    Refuse,
+}
+
+/// Pure RAM-guard predicate: `Ok` when `available_mb` covers
+/// `guest_mb + margin_mb`, else `Refuse` in strict mode or `Warn` in
+/// warn-only mode. Saturating addition keeps absurd margins (e.g.
+/// `--ram-guard-gb 18446744073709551615`) panic-free — they simply
+/// refuse/warn. Equality passes (the comparison is strictly `<`).
+pub fn ram_guard_verdict(
+    available_mb: u64,
+    guest_mb: u64,
+    margin_mb: u64,
+    strict: bool,
+) -> RamGuardVerdict {
+    if available_mb >= guest_mb.saturating_add(margin_mb) {
+        RamGuardVerdict::Ok
+    } else if strict {
+        RamGuardVerdict::Refuse
+    } else {
+        RamGuardVerdict::Warn
+    }
+}
+
+/// Effective (`margin_mb`, `strict`) for a config: `--ram-guard-gb N`
+/// becomes a strict `N` GiB margin; unset is the warn-only default
+/// margin.
+fn ram_guard_margin(cfg: &QemuConfig) -> (u64, bool) {
+    match cfg.ram_guard_gb {
+        Some(gb) => (gb.saturating_mul(1024), true),
+        None => (DEFAULT_RAM_GUARD_MARGIN_MB, false),
+    }
+}
+
+/// Read host total/available RAM via sysinfo, cheaply: `System::new()`
+/// plus `refresh_memory()` only (no process/CPU/disk enumeration like
+/// probe's `System::new_all()` — see `probe::recommended_accel_only`
+/// for why non-probe paths avoid `new_all`). `None` when sysinfo
+/// reports no total (unsupported/broken): the guard then fails open
+/// with a step note rather than blocking every launch.
+fn host_ram() -> Option<HostRam> {
+    let mut sys = sysinfo::System::new();
+    sys.refresh_memory();
+    let total_mb = sys.total_memory() / (1024 * 1024);
+    if total_mb == 0 {
+        return None;
+    }
+    Some(HostRam {
+        total_mb,
+        available_mb: sys.available_memory() / (1024 * 1024),
+    })
+}
+
+/// RAM-guard check run by every spawning entry point immediately before
+/// `spawn_qemu` (it cannot live inside `spawn_qemu`: that funnel
+/// returns `io::Result<Child>` and owns no step list, while the
+/// callers own the `steps` evidence joined into summaries/errors —
+/// same split as the "launching" step each caller already pushes).
+/// Always pushes a `host RAM: total X GiB, available Y GiB; guest Z MiB`
+/// step when `host` is known; pushes a WARNING step in warn-only mode
+/// below guest+margin and continues; in strict mode (`--ram-guard-gb`)
+/// instead returns `Err(refusal)` (the info step is already pushed, so
+/// callers join `steps` + refusal exactly like the loadvm refusal).
+/// `host: None` (sysinfo unavailable) pushes a skipped note and passes
+/// — fail open, documented in `host_ram`. `host` is a parameter so
+/// tests inject synthetic values (no sysinfo mock needed).
+fn ram_guard_check(
+    cfg: &QemuConfig,
+    host: Option<HostRam>,
+    steps: &mut Vec<String>,
+) -> Result<(), String> {
+    let Some(host) = host else {
+        steps.push(
+            "host RAM: unavailable (sysinfo reported no memory); RAM guard skipped".to_string(),
+        );
+        return Ok(());
+    };
+    let guest_mb = u64::from(cfg.memory_mb);
+    let (margin_mb, strict) = ram_guard_margin(cfg);
+    steps.push(format!(
+        "host RAM: total {:.1} GiB, available {:.1} GiB; guest {} MiB",
+        host.total_mb as f64 / 1024.0,
+        host.available_mb as f64 / 1024.0,
+        guest_mb
+    ));
+    match ram_guard_verdict(host.available_mb, guest_mb, margin_mb, strict) {
+        RamGuardVerdict::Ok => Ok(()),
+        RamGuardVerdict::Warn => {
+            steps.push(format!(
+                "WARNING: host available RAM ({:.1} GiB) may pressure other applications: \
+                 below guest {} MiB + {} MiB margin; consider freeing RAM or lowering --memory",
+                host.available_mb as f64 / 1024.0,
+                guest_mb,
+                margin_mb
+            ));
+            Ok(())
+        }
+        RamGuardVerdict::Refuse => Err(format!(
+            "refusing to spawn QEMU: host available RAM ({} MiB) is below guest \
+             {} MiB + --ram-guard-gb {} GiB margin ({} MiB); free host RAM, lower \
+             --memory, or lower --ram-guard-gb and retry",
+            host.available_mb,
+            guest_mb,
+            cfg.ram_guard_gb.unwrap_or(0),
+            margin_mb
+        )),
+    }
+}
+
 /// Spawn QEMU with the given config. On Windows the child is spawned
 /// with `CREATE_NO_WINDOW` and piped stdio forwarded to this
 /// process's stdout/stderr (see `configure_qemu_stdio`), so QEMU's
 /// own errors (e.g. a WHPX failure) stay visible in our terminal —
 /// when we have one — without a second console window appearing
 /// next to the SDL window. Elsewhere stdout/stderr are inherited.
+/// Callers run `ram_guard_check` immediately before calling (the
+/// host-RAM step / refusal lives in their step list); `plan` and
+/// `probe` never call this, so they never warn or refuse.
 pub fn spawn_qemu(binary: &Path, cfg: &QemuConfig) -> std::io::Result<Child> {
     let mut cmd = Command::new(binary);
     cmd.args(cfg.build_args());
@@ -758,6 +910,9 @@ pub fn run_smoke(cfg: &QemuConfig) -> Result<String, Box<dyn std::error::Error>>
         cfg.memory_mb,
         cfg.display_arg()
     )];
+    if let Err(refusal) = ram_guard_check(cfg, host_ram(), &mut steps) {
+        return Err(format!("{}\n{refusal}", steps.join("\n")).into());
+    }
     let mut child = spawn_qemu(&info.path, cfg)?;
 
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
@@ -900,6 +1055,9 @@ pub fn run_linux_boot(
         kernel.display(),
         initrd.display()
     )];
+    if let Err(refusal) = ram_guard_check(&cfg, host_ram(), &mut steps) {
+        return Err(format!("{}\n{refusal}", steps.join("\n")).into());
+    }
     let mut child = spawn_qemu(&info.path, &cfg)?;
 
     // Poll: marker seen, guest exited on its own (poweroff/panic), or timeout.
@@ -1618,6 +1776,14 @@ impl AndroidSession {
                     ));
                 }
             }
+        }
+        // RAM guard before the side effects below (data-disk creation,
+        // possible formatter-guest boots): a strict refusal here creates
+        // no disk and spawns no QEMU. The formatter guest
+        // (1024 MiB) needs no separate guard — this check, against the
+        // larger main guest with the same margin, already passed.
+        if let Err(refusal) = ram_guard_check(&cfg, host_ram(), &mut steps) {
+            return Err(format!("{}\n{refusal}", steps.join("\n")).into());
         }
 
         if let Some(disk) = cfg.disk.clone() {
@@ -4389,5 +4555,139 @@ mod tests {
         // Shell-failure text without markers is unknown, not evidence.
         assert!(parse_presence_poll("error: device offline").unknown);
         assert!(parse_presence_poll("").unknown);
+    }
+
+    #[test]
+    fn ram_guard_verdict_table() {
+        use super::{ram_guard_verdict, RamGuardVerdict};
+        // (available_mb, guest_mb, margin_mb, strict, expected)
+        let cases = [
+            // Comfortable headroom: ok in both modes (32 GiB host, 8 GiB guest).
+            (20000, 8192, 4096, false, RamGuardVerdict::Ok),
+            (20000, 8192, 4096, true, RamGuardVerdict::Ok),
+            // Exactly guest + margin passes (comparison is strictly `<`).
+            (12288, 8192, 4096, false, RamGuardVerdict::Ok),
+            (12288, 8192, 4096, true, RamGuardVerdict::Ok),
+            // One MiB below: warn-only vs strict refuse.
+            (12287, 8192, 4096, false, RamGuardVerdict::Warn),
+            (12287, 8192, 4096, true, RamGuardVerdict::Refuse),
+            // No available RAM at all.
+            (0, 8192, 4096, false, RamGuardVerdict::Warn),
+            (0, 8192, 4096, true, RamGuardVerdict::Refuse),
+            // Zero margin (`--ram-guard-gb 0`): only the guest itself must fit.
+            (8192, 8192, 0, true, RamGuardVerdict::Ok),
+            (8191, 8192, 0, true, RamGuardVerdict::Refuse),
+            (8191, 8192, 0, false, RamGuardVerdict::Warn),
+            // Degenerate zero guest/margin.
+            (0, 0, 0, false, RamGuardVerdict::Ok),
+            (0, 0, 0, true, RamGuardVerdict::Ok),
+            // Absurd margin saturates instead of overflowing (debug builds
+            // panic on overflow; saturating_add must not).
+            (u64::MAX - 1, 8192, u64::MAX, true, RamGuardVerdict::Refuse),
+            (u64::MAX, 8192, u64::MAX, false, RamGuardVerdict::Ok),
+        ];
+        for (available, guest, margin, strict, expected) in cases {
+            assert_eq!(
+                ram_guard_verdict(available, guest, margin, strict),
+                expected,
+                "available={available} guest={guest} margin={margin} strict={strict}"
+            );
+        }
+    }
+
+    #[test]
+    fn ram_guard_warns_by_default_and_refuses_when_strict() {
+        use super::{ram_guard_check, HostRam};
+        let host = Some(HostRam {
+            total_mb: 32768,
+            available_mb: 10000,
+        });
+        // Default (ram_guard_gb=None): warn-only with the 4 GiB margin
+        // (10000 < 8192 + 4096): info + WARNING steps, spawn allowed.
+        let cfg = QemuConfig {
+            memory_mb: 8192,
+            ..QemuConfig::default()
+        };
+        let mut steps = Vec::new();
+        let verdict = ram_guard_check(&cfg, host, &mut steps);
+        assert!(verdict.is_ok(), "warn-only must not refuse: {verdict:?}");
+        assert_eq!(steps.len(), 2, "steps: {steps:?}");
+        assert!(
+            steps[0].contains("host RAM: total 32.0 GiB, available 9.8 GiB; guest 8192 MiB"),
+            "info step: {}",
+            steps[0]
+        );
+        assert!(
+            steps[1].contains("WARNING: host available RAM"),
+            "warning step: {}",
+            steps[1]
+        );
+        assert!(
+            steps[1].contains("may pressure other applications"),
+            "warning step: {}",
+            steps[1]
+        );
+        // Strict (--ram-guard-gb 4): same numbers refuse; the info step is
+        // already pushed so callers can join steps + refusal as evidence.
+        let cfg = QemuConfig {
+            memory_mb: 8192,
+            ram_guard_gb: Some(4),
+            ..QemuConfig::default()
+        };
+        let mut steps = Vec::new();
+        let refusal = ram_guard_check(&cfg, host, &mut steps).expect_err("strict must refuse");
+        assert!(
+            refusal.contains("refusing to spawn QEMU"),
+            "refusal: {refusal}"
+        );
+        assert!(refusal.contains("--ram-guard-gb 4"), "refusal: {refusal}");
+        assert_eq!(steps.len(), 1, "info step precedes refusal: {steps:?}");
+        assert!(steps[0].starts_with("host RAM:"), "info step: {}", steps[0]);
+    }
+
+    #[test]
+    fn ram_guard_passes_at_exact_threshold_and_when_unknown() {
+        use super::{ram_guard_check, HostRam};
+        // Exactly guest + strict margin (8192 + 4096): allowed, info step only.
+        let cfg = QemuConfig {
+            memory_mb: 8192,
+            ram_guard_gb: Some(4),
+            ..QemuConfig::default()
+        };
+        let host = Some(HostRam {
+            total_mb: 32768,
+            available_mb: 12288,
+        });
+        let mut steps = Vec::new();
+        assert!(ram_guard_check(&cfg, host, &mut steps).is_ok());
+        assert_eq!(steps.len(), 1, "steps: {steps:?}");
+        assert!(!steps[0].contains("WARNING"), "steps: {steps:?}");
+        // Unknown host RAM (sysinfo reported nothing): fail open with a
+        // note, even in strict mode with an absurd margin.
+        let cfg = QemuConfig {
+            memory_mb: 8192,
+            ram_guard_gb: Some(1000000),
+            ..QemuConfig::default()
+        };
+        let mut steps = Vec::new();
+        assert!(ram_guard_check(&cfg, None, &mut steps).is_ok());
+        assert_eq!(steps.len(), 1, "steps: {steps:?}");
+        assert!(steps[0].contains("RAM guard skipped"), "steps: {steps:?}");
+    }
+
+    #[test]
+    fn ram_guard_is_supervisor_only_no_qemu_arg() {
+        // --ram-guard-gb never reaches the QEMU command line (like
+        // skip_install/setprops): build_args is byte-identical.
+        let cfg = QemuConfig {
+            ram_guard_gb: Some(4),
+            ..QemuConfig::default()
+        };
+        let joined = cfg.build_args().join(" ");
+        assert_eq!(joined, QemuConfig::default().build_args().join(" "));
+        assert!(
+            !joined.contains("ram-guard") && !joined.contains("ram_guard"),
+            "args: {joined}"
+        );
     }
 }
