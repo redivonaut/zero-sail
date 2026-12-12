@@ -155,9 +155,10 @@ game, but it never advances. Evidence (Houdini 9):
   version 6`, `Initialize library 12.0.0a_y... successfully`) and FGO
   starts (Java/Firebase init), but the process SIGSEGVs through a null
   pointer (`eip=0`, SEGV_MAPERR) ~230 ms later at first ARM native
-  load — deterministic on every spawn. Next: extras variant
-  (`tcbxa/tcbxs/xstdata` seeded) + null-callback-slot identification
-  (**verdict TODO**, see troubleshooting).
+  load — deterministic on every spawn. The versym+extras variant
+  (`tcbxa/tcbxs/xstdata` seeded from Houdini 9) crashed **identically**
+  — tcbx seeding ruled out. Next: null-callback-slot identification +
+  A12-libnb mediation (**verdict TODO**, see troubleshooting).
 - Conclusion: a local wait, most consistent with an async-load completion
   signal (futex/atomic) lost under Houdini 9 vs Unity 6000.0.68f1 — a
   translator incompatibility, not a network problem. (Play Asset Delivery

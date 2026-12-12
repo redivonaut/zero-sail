@@ -181,10 +181,13 @@ evidence is not restated — see
   first ARM native load; deterministic on every spawn; no
   `Expected CPU feature` lines. (The run's supervisor "OK: Rank A"
   verdict was a heuristic artifact — foreground was the Application
-  Error dialog; the game crashed.) Next steps: extras variant
-  seeding `tcbxa/tcbxs/xstdata`, and identifying the null callback
-  slot Houdini 12 calls through the A9 libnb v4 mediator / A9 ART
-  runtime callbacks — **verdict TODO**.
+  Error dialog; the game crashed.) **Extras variant tested
+  2026-12-11: FAILED, identical crash** (`Found version 6` →
+  tombstone ~90 ms after spawn) — seeding Houdini 9
+  `tcbxa/tcbxs/xstdata` does not fix it; tcbx absence ruled out.
+  Next: identify the null callback slot Houdini 12 calls through the
+  A9 libnb v4 mediator / A9 ART runtime callbacks, and/or mediate
+  with A12 libnb — **verdict TODO**.
 - **See also:** README Android-x86 post-disclaimer stall (Transplant 2).
 
 ## Diagnostic tooling pointers
