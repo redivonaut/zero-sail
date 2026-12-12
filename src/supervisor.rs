@@ -2374,19 +2374,42 @@ pub fn run_fgo_test(
                 .to_string(),
         );
     } else {
-        for _ in 0..24 {
-            if let Some(out) = s.adb_shell(
-                "test -s /system/lib/libhoudini.so && echo READY; getprop init.svc.nativebridge; getprop net.dns1",
+        // Bliss 16's bridge is libndk_translation, not Houdini: there is
+        // no non-empty /system/lib/libhoudini.so on that guest (absent or
+        // a 0-byte placeholder), so the READY poll below would burn its
+        // full 24x10s budget on every cold run before launching anyway.
+        // One getprop pre-check (10s): if the bridge is ndk_translation,
+        // skip the poll. A libhoudini.so / empty / unknown value, and any
+        // adb failure (None), fall through to the Houdini poll unchanged.
+        // persist.sys.nativebridge is fetched alongside for context; it
+        // is normally "1"/empty, not a bridge library name.
+        let bridge_prop = s
+            .adb_shell(
+                "getprop ro.dalvik.vm.native.bridge; getprop persist.sys.nativebridge",
                 Duration::from_secs(10),
-            ) {
-                let flat = out.trim().replace('\n', " ");
-                s.steps.push(format!("nativebridge check: {flat}"));
-                if flat.contains("READY") {
-                    houdini_ready = true;
-                    break;
+            )
+            .map(|o| o.trim().replace('\n', " "))
+            .unwrap_or_default();
+        if bridge_prop.contains("ndk_translation") {
+            houdini_ready = true;
+            s.steps
+                .push("nativebridge check: libndk_translation (no libhoudini wait)".to_string());
+        }
+        if !houdini_ready {
+            for _ in 0..24 {
+                if let Some(out) = s.adb_shell(
+                    "test -s /system/lib/libhoudini.so && echo READY; getprop init.svc.nativebridge; getprop net.dns1",
+                    Duration::from_secs(10),
+                ) {
+                    let flat = out.trim().replace('\n', " ");
+                    s.steps.push(format!("nativebridge check: {flat}"));
+                    if flat.contains("READY") {
+                        houdini_ready = true;
+                        break;
+                    }
                 }
+                s.wait_seconds(Duration::from_secs(10));
             }
-            s.wait_seconds(Duration::from_secs(10));
         }
     }
     s.steps
