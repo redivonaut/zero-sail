@@ -93,3 +93,14 @@ internal snapshot: it carries no VM state, is restored by copying
 the file back over the live data disk (not via `-loadvm`), and holds
 only while the server asset version is current (**restore verdict
 TODO** — not yet exercised).
+
+Since 2026-12-12 the convention is wrapped by `zero-sail checkpoint
+save|list|restore` (`src/launcher.rs`): `save` copies the profile
+data disk with sha256 (source hashed before AND after the copy) +
+`qemu-img check` verification and writes the `.sha256`/`.txt`
+records; `list` tabulates the checkpoints with sha256
+re-verification; `restore` re-verifies sha256, keeps a `.bak` of the
+current disk, copies back, and re-checks. The save→list→restore
+file round-trip was exercised 2026-12-12 on a small synthetic qcow2
+(unit test + CLI in a scratch cwd); the in-guest verdict for a real
+Bliss restore is still the TODO above.

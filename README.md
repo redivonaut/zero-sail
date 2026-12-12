@@ -52,7 +52,8 @@ Not a finished product; see the rank scale below.
 - [x] **Phase 2b — Android boot** (`boot-android`; `scripts/prepare-android.py`): Android-x86 9.0-r2 reaches `sys.boot_completed=1` over adb — **Rank S**.
       Key findings: `-cpu` must stay `qemu64` (`host`/`max` trip WHPX XSAVE bug); NIC/policy-routing workaround: serial-console socket + static 10.0.2.15 + adbd on TCP 5555.
 - [x] **Phase 3 — display + input**: SDL `--window` plus headless QMP screendumps/adb `input`; headless GL devices use `-display egl-headless,gl=on` automatically (`97cc990`), with an automatic loopback VNC/RFB screendump fallback when QMP returns `no surface` (`5269df8`, `--vnc-port`, automatic QMP port +1) — interactive VNC display remains not implemented.
-- Supervisor hardening (2026-12-11): phase-aware early-exit when the game main pid disappears after first foreground (`001b395`), and a host RAM guardrail — warn-only by default, `--ram-guard-gb N` refuses spawn below guest + N GiB available (`4835b42`).
+      **Windowed input (2026-12-12):** the classic `-display sdl` click-to-grab shape with the default relative PS/2 mouse — the first click in the window grabs the pointer, Ctrl+Alt+G releases, and Android classifies the mouse as a mouse, so clicks are taps (live-verified on Bliss 15: `BTN_MOUSE` in the guest + UI reaction). Both seamless-cursor variants are broken in QEMU 11.1/11.2 Windows builds and were removed: the `usb-tablet` soft-grab drops button events for absolute devices (SDL #5301 family), and `show-cursor=on` + click-to-grab kills button delivery too — `--no-grab` is now a deprecated no-op. `scripts/input-probe.ps1` synthesizes clicks/drags/keys at the window with pixel-diff verification; see [troubleshooting](docs/troubleshooting.md).
+- Supervisor hardening (2026-12-11): phase-aware early-exit when the game main pid disappears after first foreground (`001b395`), and a host RAM guardrail — warn-only by default, `--ram-guard-gb N` refuses spawn below guest + N GiB available (`4835b42`). (2026-12-12: commit-aware on Windows — the verdict runs on commit headroom via `GlobalMemoryStatusEx`, the ceiling `cannot set up guest memory 'pc.ram'` actually hits; physical-RAM pressure alone is a pagefile-backed paging NOTE, so a large pagefile lets guests spawn beside RAM-heavy host processes.)
 - [x] **Phase 2c — persistent `/data`** (`DATA=/dev/sda1`): one-shot Alpine formatter guest creates MBR + ext4 on first use;
       later boots reuse the disk untouched, so apps/settings/downloads persist.
 - [ ] **Phase 4 — FGO investigation** (`fgo-test`): install the user-supplied
@@ -65,11 +66,14 @@ Not a finished product; see the rank scale below.
       under TCG, Rank B (title rendered, touch verified) and Rank D (login
       reached on a fresh install, 2026-12-11).** Details and evidence:
       [Phase 4 results](#phase-4-results-so-far) below.
-- [ ] **Phase 5 — packaging / first-run UX** (planned): a release
-      `zero-sail.exe` (`cargo build --release`, already verified) with a
-      first-run flow that checks prerequisites, prepares a guest image,
-      installs the user's own FGO splits, and snapshots a checkpoint
-      after the in-game download. See [Packaging (planned)](#packaging-planned).
+- [ ] **Phase 5 — packaging / first-run UX** (first-run UX done,
+      release packaging planned): the console first-run wizard
+      (`zero-sail setup`: prereq checks, guest-prep offer, splits
+      check, next-command) and the disk-file checkpoint commands
+      (`zero-sail checkpoint save/list/restore`) are implemented in
+      `src/launcher.rs`; the release `zero-sail.exe` packaging
+      (icon, portable zip vs installer, signing) is still planned /
+      undecided. See [Packaging](#packaging).
 
 ## Phase 4 results so far
 
@@ -439,45 +443,83 @@ guests need.
   `--rounds N` shortens the late-observation phase.
 - Serial-root diagnostics exist only on Android-x86 9 (Bliss has no
   console shell); the core install/launch/drive flow works on all guests.
+- `scripts/input-probe.ps1` — host-side window-input probe (PowerShell
+  5.1): finds the QEMU SDL window by title, synthesizes clicks/drags/
+  keys, reports before/after pixel diffs; see the troubleshooting
+  entry "Clicks in the SDL window do not reach the guest".
 
 </details>
 
-## Packaging (planned)
+## Packaging
 
-Planned, not implemented. Goal: a double-clickable `zero-sail.exe` on
-Windows whose first run takes a user from a clean checkout to a
-bootable FGO guest, without bundling anyone else's game data.
+Goal: a double-clickable `zero-sail.exe` on Windows whose first run
+takes a user from a clean checkout to a bootable FGO guest, without
+bundling anyone else's game data. The **first-run UX half is
+implemented** (2026-12-12: console wizard + checkpoint commands in
+`src/launcher.rs`); the **release-packaging half** (icon, portable
+zip vs installer, signing, release process) is still planned /
+undecided — the decision-ready analysis lives in
+[docs/packaging.md](docs/packaging.md).
 
-Intended first-run flow:
+Implemented first-run flow (`zero-sail setup`):
 
-- **Prerequisite checks** — QEMU (`qemu-system-x86_64`), `adb`
-  (platform-tools), and on Windows the `HypervisorPlatform` feature,
-  each with a pointer to install/enable it if missing (see
-  [Prerequisites](#prerequisites-phase-1) below for the checks that
-  already exist).
-- **Guest image preparation** — run the existing host-side prep
-  scripts (`scripts/prepare-android.py` / `prepare-bliss.py`)
-  automatically to download/verify/extract the chosen guest ISO into
-  `images/`, and create the persistent ext4 `DATA=` qcow2 disk.
-- **Your own FGO splits** — the user supplies their own FGO splits
-  (exact picker UX undecided: file picker, drag-and-drop, or both).
-  Splits are never bundled or downloaded by Zero Sail.
-- **Install + download, then checkpoint** — automated install and
-  the in-game 1.37 GB asset download from official servers, with
-  progress reporting, then a local checkpoint snapshot taken *after*
-  the download completes. That snapshot holds only data the user
-  downloaded on their own disk; it is explicitly not a shipped
+- **Prerequisite checks** — QEMU (`qemu-system-x86_64`, via the same
+  `locate_qemu` the run paths use), `adb` (platform-tools, via
+  `locate_adb`), and on Windows the `HypervisorPlatform` feature:
+  probed read-only (a running hypervisor answers via CPUID; the
+  authoritative `Get-WindowsOptionalFeature` check needs elevation,
+  so the wizard prints the elevated check/enable commands instead).
+  Each missing item prints its install/enable pointer (see
+  [Prerequisites](#prerequisites-phase-1) below).
+- **Guest image preparation** — the chosen profile's
+  kernel/initrd/ISO are checked against the `guest_profile()` paths;
+  when missing, the wizard prints the profile-correct prep command
+  (`scripts/prepare-android.py` / `prepare-bliss.py`, plus
+  `--version 16` for Bliss 16) and offers to run it via python
+  (output streamed). The persistent ext4 `DATA=` qcow2 disk is
+  created and formatted automatically on first boot (formatter
+  guest); its absence is reported, not treated as an error.
+- **Your own FGO splits** — the splits dir (default
+  `images/fgo/arm64_v8a`) is verified for the base APK + the
+  ABI-matching config split; `.xapk` extraction is explained when
+  missing. Splits are never bundled or downloaded by Zero Sail.
+- **Exact next command** — the wizard ends by printing the
+  `fgo-test` command line for the resolved profile (`--window`,
+  `--memory`; `--no-reinstall` when the persistent disk already
+  exists; `--accel tcg --cpu max` for Bliss 16).
+- **Checkpoint / restore** — `zero-sail checkpoint save|list|restore`
+  wraps the disk-file checkpoint convention
+  (`images/checkpoints/<name>.qcow2` + sha256 + metadata record;
+  `savevm` is migration-blocked on the WHPX path, so checkpoints are
+  disk files, not internal snapshots): `save` copies the profile
+  data disk with sha256 + `qemu-img check` verification, `list`
+  tabulates and re-verifies, `restore` keeps a `.bak` of the current
+  disk, copies back, and re-checks. A checkpoint holds only data the
+  user downloaded on their own disk; it is explicitly not a shipped
   preload — redistributing FGO data is out of scope and downloaded
   assets are version-locked to the game build anyway.
-- **Later launches** — restore the checkpoint/persistent disk as the
+- **CI-friendly** — every step works non-interactively via
+  `--guest` / `--apk-dir` / `--memory` / `--yes`; prompts appear only
+  on a terminal.
+
+Still planned / undecided (release packaging):
+
+- App icon; portable zip vs installer vs winget (analysis and
+  recommendation in [docs/packaging.md](docs/packaging.md): portable
+  zip first).
+- Signed release process (no tagged releases exist yet).
+- Automated install + in-game 1.37 GB download orchestration with a
+  checkpoint taken *after* the download completes (the `checkpoint`
+  commands exist; the automatic download-then-save flow is not
+  wired).
+- Later launches restoring the checkpoint/persistent disk as the
   fast path (cf. the existing `--snapshot-after-boot`/`--loadvm`
   restore: 26 s waited vs ~3 min cold boot on Bliss 16/TCG), with a
   cold boot as fallback if no valid checkpoint exists.
 
-Release build: `cargo build --release` already produces
-`zero-sail.exe` (~5 MB, tests 7/7). Still undecided/missing: app
-icon, installer (or portable zip), and whether the UX is a GUI shell
-or a console wizard driving the first-run steps above.
+Release build: `cargo build --release` produces `zero-sail.exe`
+(~5 MB). The first-run UX is a console wizard (not a GUI shell);
+`zero-sail help` lists the `setup` / `checkpoint` entries.
 
 ## Usage
 
@@ -501,7 +543,7 @@ python scripts/prepare-strace-guest.py  # fetch in-guest strace tools (+ build
 python scripts/prepare-bliss.py            # Bliss 15.9.2 (Houdini bridge)
 python scripts/prepare-bliss.py --version 16  # Bliss 16.9.7 (ndk_translation)
 cargo run -- boot-android --guest bliss
-cargo run -- fgo-test --guest bliss --rounds 6 --window  # --window: interactive SDL window; [--no-grab]: no pointer capture/Ctrl+Alt+G
+cargo run -- fgo-test --guest bliss --rounds 6 --window  # --window: interactive SDL window — first click in it grabs the pointer, Ctrl+Alt+G releases
 # Bliss 16 under the default WHPX aborts (ndk_translation F16C check, see
 # Phase 4 results); the known-working form is TCG, which is slow, so allow
 # many rounds:
@@ -512,6 +554,14 @@ cargo run -- fgo-test --guest bliss16 --apk-dir images/fgo/arm64_v8a --accel tcg
 # required; restore reverts the disk, so installs/downloads are redone):
 cargo run -- boot-android --guest bliss16 --accel tcg --cpu max --memory 8192 --smp 4 --timeout 900 --snapshot-after-boot bliss16-tcg-max-smp4-8192
 cargo run -- boot-android --guest bliss16 --accel tcg --cpu max --memory 8192 --smp 4 --timeout 300 --loadvm bliss16-tcg-max-smp4-8192
+# First-run wizard (prereqs + guest-prep offer + splits check, then the
+# exact fgo-test command; --guest/--apk-dir/--memory/--yes for CI):
+cargo run -- setup --guest bliss --yes
+# Disk-file checkpoints under images/checkpoints/ (savevm is
+# WHPX-blocked, so checkpoints are disk files, not internal snapshots):
+cargo run -- checkpoint save --profile bliss --name post-download
+cargo run -- checkpoint list
+cargo run -- checkpoint restore --profile bliss --name post-download
 cargo test                    # unit tests (accel selection, QEMU args)
 ```
 
@@ -523,7 +573,7 @@ cargo test                    # unit tests (accel selection, QEMU args)
 - [Troubleshooting](docs/troubleshooting.md) — recorded failure signatures as symptom → cause → fix/diagnostic.
 - [Development](docs/development.md) — build/test/run commands, repo layout, environment variables, `images/` policy, and code-style notes.
 - [User guide](docs/user-guide.md) — clean-Windows first run: prerequisites, guest prep, first boot, your own splits, screens and timings you will see.
-- [Packaging](docs/packaging.md) — Phase 5 decision-ready analysis: portable zip vs installer vs winget, recommended zip layout, first-run preflight gaps, and the release checklist (planned, not implemented).
+- [Packaging](docs/packaging.md) — Phase 5: first-run wizard + checkpoint commands (implemented, `src/launcher.rs`) and the decision-ready release-packaging analysis: portable zip vs installer vs winget, recommended zip layout, release checklist (planned).
 - [Optimization](docs/optimization.md) — single-variable boot/load experiment runbook (cold-boot matrix, winner-takes-all Phase 2), measured baselines, and the boot-watcher tool.
 - [Diagnostics](docs/diagnostics.md) — automatic `fgo-test` captures, manual adb captures, in-guest tool builds, frame-file naming, and QMP notes.
 - [FAQ](docs/faq.md) — honest answers and known limitations (login/save status, TCG speed, downloads, audio, missing hardware).

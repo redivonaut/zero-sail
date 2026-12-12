@@ -1,11 +1,16 @@
-# Packaging (Phase 5 — analysis, not yet implemented)
+# Packaging (Phase 5 — first-run UX implemented; release packaging planned)
 
 Decision-ready analysis for packaging the release build. The user
-decides; recommendations are marked **(recommended)**. Nothing here is
-implemented yet — see the planned status in the
-[README Packaging section](../README.md#packaging-planned) and the
-release-process-TBD note in [CHANGELOG](../CHANGELOG.md). This page
-does not change code, build anything, or run QEMU/adb.
+decides; recommendations are marked **(recommended)**. **Status
+2026-12-12:** the first-run UX half is implemented — `zero-sail
+setup` (the §3 wizard proposal, console form) and `zero-sail
+checkpoint save/list/restore` (the disk-file checkpoint convention)
+shipped in `src/launcher.rs`; see the
+[README Packaging section](../README.md#packaging). The
+release-packaging analysis below (zip layout, release checklist,
+open decisions) is still not implemented, and the release-process-TBD
+note in [CHANGELOG](../CHANGELOG.md) stands. This page does not
+change code, build anything, or run QEMU/adb.
 
 Rank terms follow the
 [README rank scale](../README.md#rank-scale-what-done-means-for-research):
@@ -17,7 +22,7 @@ progresses, **B** title renders, **D** login reached.
 **(Recommended) Ship a portable zip first; defer installer and winget
 until a signed, GUI/productized release is actually wanted.** The zip
 is just the recorded ~5 MB release exe (`cargo build --release`; size
-as recorded in the [README](../README.md#packaging-planned) and
+as recorded in the [README](../README.md#packaging) and
 [development.md](development.md#build-test-run)) plus docs, licenses
 and prep scripts. It needs no admin rights, upgrades by extracting
 over the old folder while `images/` (data disks, internal snapshots,
@@ -28,8 +33,8 @@ steps that no delivery mechanism can automate anyway (below).
 ## Verified starting points (from this repo)
 
 - **One exe, external prerequisites.** `cargo build --release`
-  produces `zero-sail.exe` (recorded as ~5 MB, tests 7/7, in the
-  [README](../README.md#packaging-planned)). QEMU and adb are never
+  produces `zero-sail.exe` (recorded as ~5 MB, in the
+  [README](../README.md#packaging)). QEMU and adb are never
   bundled: `locate_qemu()` tries `ZERO_SAIL_QEMU` (legacy
   `FGO_EMU_QEMU`), PATH, then `C:\Program Files\qemu\...` on Windows;
   `locate_adb()` tries `ZERO_SAIL_ADB` (legacy `FGO_EMU_ADB`), PATH,
@@ -38,11 +43,13 @@ steps that no delivery mechanism can automate anyway (below).
   — see [development.md environment variables](development.md#environment-variables).
 - **Python prep scripts are host-side only.** `scripts/prepare-*.py`
   download/verify/extract guest images into `images/`; they are not
-  embedded in or invoked by `zero-sail.exe` today
+  embedded in `zero-sail.exe`
   ([development.md repo layout](development.md#repo-layout); prep
   script details in [guests.md](guests.md#prep-scripts-host-side-into-images)).
-  A zip therefore still needs Python for first-run guest prep unless
-  prep invocation is built later.
+  Prep invocation is built (2026-12-12): `zero-sail setup` offers to
+  run the profile's prep script via python (streamed; auto-accepted
+  with `--yes`) — but the script itself still runs on the host, so a
+  zip therefore still needs Python for first-run guest prep.
 - **`images/` paths are working-directory-relative in code.** Guest
   kernel/initrd/ISO/data-disk paths are `PathBuf::from("images/...")`
   in `src/main.rs`/`src/supervisor.rs`, not anchored to the exe's
@@ -175,7 +182,26 @@ it and move `images/` across). Uninstall = delete the folder. Prereqs
 installed separately (QEMU, adb, HypervisorPlatform) are untouched by
 both — say so explicitly so nobody expects the zip to remove them.
 
-## 3. First-run wizard gaps and minimal console UX (proposal)
+## 3. First-run wizard gaps and minimal console UX (implemented 2026-12-12 as `zero-sail setup`)
+
+**Implemented status (2026-12-12, `src/launcher.rs` + unit tests):**
+the `setup` wizard ships the proposal below in console form —
+prereq checks with the install pointers (QEMU, adb; `HypervisorPlatform`
+probed read-only via the CPUID hypervisor bit, because
+`Get-WindowsOptionalFeature` fails unelevated — the wizard then prints
+the elevated check/enable commands and the user-guide pointer),
+profile-aware guest-file checks with an offer to run the prep script
+via python (streamed), the FGO splits check with `.xapk` extraction
+guidance, and the exact next `fgo-test` command. Every step is
+non-interactive via `--guest`/`--apk-dir`/`--memory`/`--yes` (CI).
+`zero-sail checkpoint save|list|restore` additionally wraps the
+disk-file checkpoint convention (docs/snapshots.md) — not part of
+this proposal. Still open from this section: the step-1
+working-folder-writability preflight, a standalone `check-adb`
+subcommand (setup covers adb instead), and the boot-path error hints
+inside the supervisor (unchanged; `setup` prints the profile-correct
+hints up front). The gaps below are kept as the record of what was
+found:
 
 Current failures are raw errors, and ordering can mislead:
 
@@ -304,7 +330,10 @@ document.
   preflight (§3) first** (print-and-exit); GUI shell only later, if
   prep-script automation and profile/split pickers justify it. The
   splits-picker form (file picker vs drag-and-drop vs manual folder)
-  is part of this decision ([README Packaging](../README.md#packaging-planned)).
+  is part of this decision ([README Packaging](../README.md#packaging)).
+  *Status: the console wizard (§3) has shipped — `zero-sail setup`
+  prompts for profile/splits on a terminal and takes `--guest`/
+  `--apk-dir` flags otherwise; no GUI shell exists.*
 - **App icon** — **(recommended) defer**; a console zip works without
   one. If wanted later, embedding an icon is a build-time change, not
   a zip-layout change.
@@ -315,12 +344,14 @@ document.
 - **Prep-script automation** (exe invoking `scripts/prepare-*.py`,
   needing Python) — **(recommended) print the exact command and exit
   for v1**; automation later if the console wizard earns it.
+  *Status: shipped beyond v1 — `setup` prints the command and offers
+  to run it via python (streamed); `--yes` auto-accepts.*
 - **winget submission** — **(recommended) defer** until tagged
   releases exist and a maintainer owns per-version manifest upkeep (§1c).
 
 ## See also
 
-- [README Packaging (planned)](../README.md#packaging-planned) and
+- [README Packaging](../README.md#packaging) and
   [user guide](user-guide.md) — first-run steps this packaging must not
   duplicate inaccurately.
 - [Development](development.md) — build/test commands, environment

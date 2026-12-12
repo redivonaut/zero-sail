@@ -152,6 +152,33 @@ adb, takes screendumps along the way, and captures logcat and smaps
 at the end — what it captures automatically is listed in
 [diagnostics.md](diagnostics.md#automatic-captures-in-fgo-test).
 
+### Driving the window by hand
+
+With `--window`, the QEMU SDL window takes mouse and keyboard once
+grabbed: the **first click inside the window** grabs the pointer
+(QEMU's standard click-to-grab; that click is consumed by the grab),
+later clicks are taps — Android classifies the emulated mouse as a
+mouse, where a click is a tap — and the pointer moves with the
+mouse. **Ctrl+Alt+G** releases the grab so the cursor returns to the
+desktop; clicking back in re-grabs. `--no-grab` used to select a
+seamless-cursor shape; QEMU 11.1/11.2 Windows builds drop mouse
+button events in both of those modes, so the flag is now a
+deprecated no-op and every windowed run uses the click-to-grab
+shape (details and evidence:
+[troubleshooting](troubleshooting.md)).
+
+`scripts/input-probe.ps1` automates the same path for testing: it
+finds the QEMU window by title, restores and focuses it,
+synthesizes `click`/`drag`/`key` actions at fractional client
+coordinates, and captures before/after client-area screenshots with
+pixel-diff percentages. Pair it with `adb shell getevent -l` in the
+guest to watch the events land:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\input-probe.ps1 `
+    -TitlePattern qemu -Actions 'click 0.5,0.5; drag 0.3,0.3 0.7,0.7 500'
+```
+
 ## 6. What you will see
 
 Normal flow recorded in the README: Type-Moon logo → fiction

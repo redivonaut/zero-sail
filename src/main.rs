@@ -4,9 +4,14 @@
 //! top, then delegate to `supervisor::run_*`. Each `run_*` returns either
 //! a joined step summary (printed to stdout, exit success) or an error
 //! carrying the same evidence (printed to stderr, exit failure).
+//! The `setup` first-run wizard and the `checkpoint` disk-file
+//! checkpoint commands live in `launcher` (Phase 5 first-run UX): they
+//! drive the same lookups (`supervisor::locate_qemu`/`locate_adb`,
+//! `guest_profile`) and return exit codes directly.
 //! `probe` / `check-qemu` / `plan` never spawn QEMU; with no subcommand,
 //! `probe` runs.
 
+mod launcher;
 mod probe;
 mod supervisor;
 mod vnc_client;
@@ -69,8 +74,8 @@ USAGE:
                              `--guest bliss` uses the BlissOS 15 profile
                              (separate data disk; in-system ARM bridge;
                              enriched default `-cpu` as under `boot-android`)
-                             `--window` shows an interactive SDL window; `--no-grab` stops SDL
-                              capturing your pointer (no Ctrl+Alt+G needed)
+                             `--window` shows an interactive SDL window: the first click inside
+                              grabs the pointer (Ctrl+Alt+G releases); `--no-grab` is a deprecated no-op
                              (default is headless + QMP screendumps).
                              `--vga-device <D>` with a GL device (e.g.
                              virtio-vga-gl) is automatic: windowed uses
@@ -118,6 +123,38 @@ USAGE:
                              refuse to spawn when host available RAM < guest `--memory` + N GiB.
                              Default off: warn-only when available < guest + 4 GiB (spawn
                              continues). `plan` never spawns, so it never refuses.
+  zero-sail setup [--guest NAME] [--apk-dir DIR] [--memory MB] [--yes]
+                             First-run wizard (Phase 5): check QEMU, adb and
+                             the HypervisorPlatform feature (each missing
+                             item prints its install pointer), the chosen
+                             guest profile's kernel/initrd/ISO (offering to
+                             run the profile's prepare-*.py via python),
+                             and the FGO splits dir, then print the exact
+                             fgo-test command to run next. Guests:
+                             android-x86 (default) | bliss | bliss16;
+                             default apk-dir images/fgo/arm64_v8a.
+                             Non-interactive for CI: --guest/--apk-dir/
+                             --yes (or a non-terminal stdin) suppress all
+                             prompts; --yes also accepts running the prep
+                             script when guest files are missing.
+  zero-sail checkpoint save --profile P --name N
+                             Disk-file checkpoint under images/checkpoints/
+                             (savevm is WHPX-blocked, so checkpoints are
+                             disk files, not internal snapshots): copy the
+                             profile's data disk (QEMU off for it) to
+                             <name>.qcow2, verify with qemu-img check +
+                             sha256, and record the sha256 + metadata
+                             beside it.
+  zero-sail checkpoint list [--no-verify]
+                             Table of checkpoints (name, profile, size,
+                             created, sha256 ok?); --no-verify skips the
+                             sha256 re-hash.
+  zero-sail checkpoint restore --profile P --name N [--yes]
+                             Copy a checkpoint back over the profile's data
+                             disk (keeps a .bak of the current disk first;
+                             re-verifies sha256 + qemu-img check). Cold
+                             boot: RAM state is not carried. Interactive
+                             confirmation unless --yes.
   zero-sail help               This text
 
 With no subcommand, `probe` runs.
@@ -128,7 +165,8 @@ With no subcommand, `probe` runs.
 /// (`none` clears it), `--window` (clears `headless` for an SDL window),
 /// `--vga-device` (device model replacing QEMU's default VGA, e.g.
 /// `virtio-vga-gl` for VirGL; see `QemuConfig::vga_device`),
-/// `--no-grab` (absolute usb-tablet pointer; SDL won't capture),
+/// `--no-grab` (deprecated no-op — seamless-cursor modes are blocked
+/// by QEMU 11.1/11.2 Windows SDL button-event bugs),
 /// `--qmp-port` (QMP TCP port on 127.0.0.1, 1..=65535; default 4444 —
 /// give each parallel guest its own port),
 /// `--vnc-port` (VNC screendump listener port on 127.0.0.1; only
@@ -226,9 +264,15 @@ fn parse_config_args(args: &[String], mut cfg: QemuConfig) -> QemuConfig {
                 i += 1;
             }
             "--no-grab" => {
-                // Absolute usb-tablet pointer + show-cursor: host
-                // cursor never captured by the QEMU window (no
-                // Ctrl+Alt+G release needed).
+                // Deprecated no-op: the seamless-cursor shapes this
+                // flag used to select (usb-tablet soft-grab;
+                // show-cursor=on + click-to-grab) both drop mouse
+                // button events in QEMU 11.1/11.2 Windows builds
+                // (live-proven 2026-12-12), so the standard
+                // `-display sdl` click-to-grab shape is always used.
+                eprintln!(
+                    "note: --no-grab is a deprecated no-op (QEMU 11.1/11.2 Windows SDL drops button events in seamless-cursor modes); using click-to-grab shape, Ctrl+Alt+G releases"
+                );
                 cfg.sdl_grab = false;
             }
             "--loadvm" => {
@@ -324,15 +368,24 @@ fn parse_config_args(args: &[String], mut cfg: QemuConfig) -> QemuConfig {
 /// Bliss. `bliss` additionally defaults `-cpu` to the enriched SSE
 /// `qemu64` string in `BLISS_CPU_DEFAULT` (its in-system Houdini64 CPU-
 /// feature gate); the other profiles keep the bare `qemu64` seed.
-struct GuestProfile {
+/// The `setup` wizard (`launcher`) reuses this profile for its file
+/// checks, echoing `name` in the next-command line and offering
+/// `prepare_command` when files are missing.
+pub(crate) struct GuestProfile {
+    /// Profile name as typed on `--guest` ("android-x86"/"bliss"/"bliss16").
+    pub(crate) name: &'static str,
+    /// Host-side prep command that fetches this profile's kernel/initrd/
+    /// ISO into `images/` (what `zero-sail setup` offers to run; see
+    /// docs/guests.md prep scripts).
+    pub(crate) prepare_command: &'static str,
     /// Direct-boot kernel path (`-kernel`).
-    kernel: PathBuf,
+    pub(crate) kernel: PathBuf,
     /// Direct-boot initrd path (`-initrd`).
-    initrd: PathBuf,
+    pub(crate) initrd: PathBuf,
     /// Live ISO attached as IDE CD-ROM (`-drive ...,media=cdrom`).
-    cdrom: PathBuf,
+    pub(crate) cdrom: PathBuf,
     /// Persistent qcow2 DATA disk (`-drive ...,if=ide,index=0`).
-    disk: PathBuf,
+    pub(crate) disk: PathBuf,
     /// Extra kernel-cmdline fragment appended to the shared `append`
     /// string (empty for android-x86; software-rendering flags for Bliss).
     append_extra: &'static str,
@@ -360,7 +413,7 @@ const BLISS_CPU_DEFAULT: &str = "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+aes,+pcl
 
 /// Resolve the `--guest` profile: the first `--guest` flag wins; missing
 /// or unrecognized values fall back to the `android-x86` profile.
-fn guest_profile(args: &[String]) -> GuestProfile {
+pub(crate) fn guest_profile(args: &[String]) -> GuestProfile {
     let mut name = "android-x86";
     let mut i = 1;
     while i < args.len() {
@@ -378,6 +431,8 @@ fn guest_profile(args: &[String]) -> GuestProfile {
     }
     match name {
         "bliss16" => GuestProfile {
+            name: "bliss16",
+            prepare_command: "python scripts/prepare-bliss.py --version 16",
             kernel: PathBuf::from("images/bliss16/kernel"),
             initrd: PathBuf::from("images/bliss16/initrd.img"),
             cdrom: PathBuf::from("images/bliss16-v16.9.7.iso"),
@@ -386,6 +441,8 @@ fn guest_profile(args: &[String]) -> GuestProfile {
             cpu_default: "qemu64",
         },
         "bliss" => GuestProfile {
+            name: "bliss",
+            prepare_command: "python scripts/prepare-bliss.py",
             kernel: PathBuf::from("images/bliss/kernel"),
             initrd: PathBuf::from("images/bliss/initrd.img"),
             cdrom: PathBuf::from("images/bliss-v15.9.2.iso"),
@@ -394,6 +451,8 @@ fn guest_profile(args: &[String]) -> GuestProfile {
             cpu_default: BLISS_CPU_DEFAULT,
         },
         _ => GuestProfile {
+            name: "android-x86",
+            prepare_command: "python scripts/prepare-android.py",
             kernel: PathBuf::from("images/android-x86/kernel"),
             initrd: PathBuf::from("images/android-x86/initrd.img"),
             cdrom: PathBuf::from("images/android-x86_64-9.0-r2.iso"),
@@ -867,6 +926,8 @@ fn main() -> ExitCode {
                 }
             }
         }
+        "setup" => launcher::run_setup(&args),
+        "checkpoint" => launcher::run_checkpoint(&args),
         "help" | "-h" | "--help" => {
             print!("{USAGE}");
             ExitCode::SUCCESS
@@ -1142,6 +1203,28 @@ mod tests {
         ] {
             assert_eq!(seeded(&a).cpu.as_deref(), Some("qemu64"), "argv: {a:?}");
         }
+    }
+
+    #[test]
+    fn usage_lists_setup_and_checkpoint() {
+        // Phase 5 first-run UX: the usage text must carry both new
+        // subcommands (setup wizard + checkpoint save/list/restore).
+        assert!(USAGE.contains("zero-sail setup"));
+        assert!(USAGE.contains("zero-sail checkpoint save"));
+        assert!(USAGE.contains("zero-sail checkpoint list"));
+        assert!(USAGE.contains("zero-sail checkpoint restore"));
+    }
+
+    #[test]
+    fn guest_profile_names_match_profile_flags() {
+        // launcher's setup/checkpoint layers validate against these
+        // exact names; keep them byte-identical to the --guest values.
+        let names = |g: &str| guest_profile(&argv(&["setup", "--guest", g])).name;
+        assert_eq!(names("android-x86"), "android-x86");
+        assert_eq!(names("bliss"), "bliss");
+        assert_eq!(names("bliss16"), "bliss16");
+        // Unrecognized still resolves (fallback) to the android-x86 name.
+        assert_eq!(names("bogus"), "android-x86");
     }
 
     #[test]

@@ -288,6 +288,41 @@ evidence is not restated — see
   consumer is reached.
 - **See also:** README Android-x86 post-disclaimer stall (Transplant 2).
 
+## Clicks in the SDL window do not reach the guest
+
+**Symptom.** The QEMU window is visible and focused, clicks appear
+to do nothing (no UI reaction in the game), and `adb shell
+getevent -l` shows no button events when clicking.
+
+**Cause (QEMU 11.1/11.2 Windows builds).** Both "seamless cursor"
+window shapes drop mouse *button* events. The `usb-tablet`
+soft-grab (absolute device) loses them — motion reaches the guest
+but `EV_KEY` never does (SDL issue #5301 family: BUTTONUP loss
+around grab transitions, plus a static button-state latch in
+`ui/sdl2.c` that swallows later clicks once desynced) — and
+`show-cursor=on` + click-to-grab kills button delivery as well.
+Live-proven 2026-12-12 on Bliss 15 with three-layer instrumentation
+(Windows low-level mouse hook → QEMU window-title grab state →
+guest `getevent`). The classic plain `-display sdl` shape delivers
+buttons correctly: click 1 grabs, click 2+ arrive as `BTN_MOUSE`.
+Zero-sail now always uses the classic shape (`--no-grab` is a
+deprecated no-op that prints a note).
+
+**UX note.** With the classic shape the first click in the window
+only grabs the pointer (it is not forwarded as a tap); Ctrl+Alt+G
+releases the grab. This is standard QEMU behavior, not a bug.
+
+**Diagnosing a suspected input failure.** Three layers, cheapest
+first: (1) guest — `adb shell getevent -l` (needs `adb root` on
+Bliss) while clicking: motion without buttons points at the
+QEMU/SDL bug above; nothing at all points further down. (2) host —
+`scripts/input-probe.ps1 -ListWindows`, then `-Actions 'click
+0.5,0.5'`: it focuses the window, synthesizes the click, and
+reports pixel deltas. (3) if the probe reports success but the
+guest sees nothing, a Windows low-level mouse hook (`WH_MOUSE_LL`)
+script shows whether Windows receives the injected buttons at the
+right coordinates at all.
+
 ## Diagnostic tooling pointers
 
 Recorded in README's [Diagnostics tooling](../README.md#diagnostics-tooling);
@@ -308,6 +343,13 @@ pointers only, without re-explaining results:
   snapshots — `fgo-smaps-<label>.txt` (status VmSize/VmRSS lines +
   `smaps_rollup`) and `fgo-maps-<label>.txt` — at 45 s, each drive
   tap, and late rounds (needs adb root or a permissive guest).
+- **Window input probe:** `scripts/input-probe.ps1` (PowerShell
+  5.1) finds the QEMU window by title, restores/focuses it,
+  synthesizes `click`/`drag`/`key` actions at fractional client
+  coordinates via SendInput, and captures before/after client-area
+  screenshots with pixel-diff percentages (`-ListWindows` lists
+  candidate windows; `-NoScreenshots` skips capture). See
+  [clicks do not reach the guest](#clicks-in-the-sdl-window-do-not-reach-the-guest).
 - **Serial gating:** the strace/PC/stall-snapshot diagnostics run
   only when the serial console shell answered (`serial_diag_sent`),
   which README notes exists only on Android-x86 9 — Bliss has no

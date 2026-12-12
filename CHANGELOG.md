@@ -6,9 +6,10 @@ theme under a single Unreleased section. There are no tagged
 releases yet, so there are no version sections: this file is a
 milestone log derived from the README Status list and the git
 history (`git log --oneline`), not a release record. The release
-process itself is still TBD — Phase 5 packaging (release binary,
-icon, installer, first-run UX) is planned but undecided; see
-[README Packaging (planned)](README.md#packaging-planned).
+process itself is still TBD — Phase 5 first-run UX (setup wizard,
+checkpoint commands) is implemented; release packaging (icon,
+installer) is planned but undecided; see
+[README Packaging](README.md#packaging).
 
 ## [Unreleased]
 
@@ -53,6 +54,14 @@ icon, installer, first-run UX) is planned but undecided; see
 - **Display**
   - SDL `--window` display plus headless QMP screendumps and adb
     `input` taps (Phase 3). VNC is not implemented.
+  - Window input (2026-12-12): the classic `-display sdl`
+    click-to-grab shape with QEMU's default relative PS/2 mouse —
+    the first click inside the window grabs the pointer, Ctrl+Alt+G
+    releases, and Android classifies the mouse as a mouse, so
+    clicks are taps (live-verified on Bliss 15: guest `BTN_MOUSE`
+    + UI reaction). `scripts/input-probe.ps1` synthesizes
+    clicks/drags/keys at the SDL window with before/after
+    pixel-diff verification.
 
 - **Snapshot flags**
   - `--snapshot-after-boot <tag>` and `--loadvm <tag>`: internal
@@ -128,6 +137,39 @@ icon, installer, first-run UX) is planned but undecided; see
     FPS~, optional hidden console). See
     [docs/diagnostics.md](docs/diagnostics.md).
 
+- **Phase 5 first-run UX (packaging)**
+  - `zero-sail setup` (`src/launcher.rs`): console first-run wizard —
+    prerequisite checks (QEMU via `locate_qemu`, adb via
+    `locate_adb`, and on Windows the `HypervisorPlatform` feature via
+    a read-only CPUID hypervisor probe; with no hypervisor running the
+    authoritative check needs elevation, so the wizard prints the
+    elevated check/enable commands + user-guide pointer), the chosen
+    guest profile's kernel/initrd/ISO with the profile-correct
+    `prepare-*.py` command and an offer to run it via python
+    (streamed), the user-supplied FGO splits dir (base + ABI config
+    split; `.xapk` extraction guidance), and the exact `fgo-test`
+    command to run next. Non-interactive via `--guest`/`--apk-dir`/
+    `--memory`/`--yes` for CI; prompts only on a terminal.
+  - `zero-sail checkpoint save|list|restore`: wraps the repo's
+    disk-file checkpoint convention (`images/checkpoints/<name>.qcow2`
+    + `.sha256` + `.txt` record — the layout the 2026-12-11
+    post-download checkpoints established; `savevm` is
+    migration-blocked on the WHPX path, so checkpoints are disk
+    files, not internal snapshots). `save` copies the profile data
+    disk (per-disk in-use probe; source hashed before AND after the
+    copy; `qemu-img check`), `list` tabulates with sha256
+    re-verification (`--no-verify` skips), `restore` re-verifies
+    sha256, keeps a `.bak` of the current disk, copies back, and
+    re-checks (interactive confirmation unless `--yes`). Verified
+    live 2026-12-12: both existing checkpoints listed with sha256
+    ok (~12 GiB re-hashed), and a save/list/restore round-trip on a
+    small synthetic qcow2.
+  - Unit tests: SHA-256 (standard vectors + streaming equivalence),
+    checkpoint name/profile/path validation, record parsing, UTC
+    timestamp formatting, flag parsing, and a qemu-img scratch-disk
+    round-trip under `target/`. See
+    [docs/packaging.md](docs/packaging.md) §3.
+
 ### Changed
 
 - **Rank terminology**: the milestone scale is named Rank
@@ -166,18 +208,37 @@ icon, installer, first-run UX) is planned but undecided; see
   FGO was not launched/foregrounded. Legacy-XSAVE-only does not rescue
   VEX F16C under WHPX on this host; Bliss 16 arm64 remains TCG-only
   here.
-- **`--no-grab` flag (`boot-android`/`fgo-test`, shared parser):**
-  QEMU 11.1 SDL/GTK have no `grab=` display property (dummy launches
-  fail with "Parameter 'grab' is unexpected"), so `--no-grab` instead
-  emits `-display sdl,show-cursor=on` plus `-device qemu-xhci` and
-  `-device usb-tablet` (absolute pointer; SDL does not enter
-  relative-mouse grab mode, so no Ctrl+Alt+G is needed; the xhci
-  controller is required — a bare tablet fails with "No 'usb-bus'
-  bus found", dummy-verified). The default (no flag) is unchanged
-  plain `-display sdl`. Unit-tested (`cargo test` 9/9,
-  `args_respect_sdl_grab_off`), `plan --window --no-grab` verified,
-  and the corrected argument shape live-verified against a dummy
-  QEMU window (stays up, clean stderr).
+- **`--no-grab` flag (`boot-android`/`fgo-test`, shared parser) —
+  deprecated no-op (2026-12-12):** originally emitted
+  `-display sdl,show-cursor=on` plus `-device qemu-xhci` and
+  `-device usb-tablet` (absolute pointer; no Ctrl+Alt+G needed).
+  Live testing on Bliss 15 (2026-12-12) showed QEMU 11.1/11.2
+  Windows SDL builds drop mouse *button* events in both
+  seamless-cursor modes: the usb-tablet soft-grab loses buttons
+  for absolute devices (motion reached the guest, `EV_KEY` never
+  did — the SDL #5301 family plus a static button-state latch in
+  `ui/sdl2.c` that swallows later clicks once desynced), and
+  `show-cursor=on` + click-to-grab kills button delivery too. The
+  classic plain `-display sdl` shape delivers buttons correctly
+  (click 1 grabs, click 2+ arrive as taps), so every windowed run
+  now uses that shape; `--no-grab` is still accepted but prints a
+  deprecation note and changes nothing. Unit-tested
+  (`args_respect_sdl_grab_off`,
+  `args_vga_gl_windowed_no_grab_is_plain_gl_shape`),
+  `plan --window --no-grab` verified.
+- **RAM guardrail commit-aware (Windows, 2026-12-12):** the
+  guard's warn/refuse verdict now runs on commit headroom
+  (`GlobalMemoryStatusEx` `ullAvailPageFile` via raw FFI, no new
+  crate deps) — the ceiling `cannot set up guest memory 'pc.ram'`
+  actually hits (reproduced live: 2.6 GiB physical free vs 1.6
+  GiB commit free killed a 2048 MiB guest at spawn while the
+  physical-only guard merely warned). Physical-RAM pressure alone
+  is now a pagefile-backed paging NOTE instead of a warning or
+  refusal, so a large pagefile (e.g. 32 GiB on E:) lets guests
+  spawn beside RAM-heavy host processes. Off Windows the behavior
+  is bit-identical (commit `None` → physical drives the verdict).
+  Tests: `ram_guard_commit_bound_reproduces_pc_ram_failure`,
+  `ram_guard_physical_tight_commit_ample_is_advisory_not_refusal`.
 - Completed Phase 0–3 and 2c entries in the README Status list
   compressed, keeping the load-bearing findings inline.
 

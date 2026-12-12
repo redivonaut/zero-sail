@@ -92,7 +92,7 @@ token success/failure claim beyond that.
 - **Any QEMU/adb version other than §1, any guest version other than
   §2, any FGO version other than 2.141.1 (code 506)** — untested.
   The in-game download and game data are version-locked to the game
-  build (see [README Packaging](../README.md#packaging-planned)).
+  build (see [README Packaging](../README.md#packaging)).
 - **WHPX × `-cpu host`/`max`** — tested and known-broken on the
   reference host (XSAVE, §1); untried elsewhere.
 

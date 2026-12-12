@@ -59,15 +59,23 @@ pub struct QemuConfig {
     /// `-display egl-headless,gl=on` — see `vga_device`).
     /// False: `-display sdl` (interactive window).
     pub headless: bool,
-    /// SDL pointer capture (windowed display only): true keeps the
-    /// plain `-display sdl` shape (QEMU captures the pointer for
-    /// the default relative PS/2 mouse; release with Ctrl+Alt+G).
-    /// False (`--no-grab`) emits `-display sdl,show-cursor=on` plus
-    /// an absolute `usb-tablet` pointer instead: SDL does not grab
-    /// relative motion for tablets, so the host cursor moves
-    /// seamlessly in/out of the QEMU window. (QEMU 11.1 has no
-    /// `grab=` display property on SDL or GTK — verified by dummy
-    /// launches failing with "Parameter 'grab' is unexpected".)
+    /// Deprecated SDL pointer-capture hint (windowed display only):
+    /// accepted for CLI compatibility but now a no-op — both values
+    /// emit the plain `-display sdl` shape. The seamless-cursor
+    /// modes this flag used to select are both broken in QEMU
+    /// 11.1/11.2 Windows builds: the absolute `usb-tablet`
+    /// soft-grab drops mouse BUTTON events for absolute devices
+    /// (live-proven 2026-12-12 on Bliss 15: motion reached the
+    /// guest tablet, zero button events across clicks and a held
+    /// drag — the SDL #5301 family plus ui/sdl2.c's static
+    /// button-state latch swallow later clicks), and
+    /// `show-cursor=on` + click-to-grab kills button delivery too
+    /// (same live test: with show-cursor, BTN_MOUSE never reached
+    /// the guest; without it, click 1 grabs and click 2+ arrive as
+    /// taps). The shipped shape is QEMU's standard relative PS/2
+    /// mouse UX: the first click inside the window grabs the
+    /// pointer, Ctrl+Alt+G releases it, and Android classifies the
+    /// mouse as a mouse (click = tap).
     pub sdl_grab: bool,
     /// VGA/display device model (e.g. "virtio-vga-gl" for VirGL).
     /// None (default) emits no `-vga` arg at all, leaving QEMU's
@@ -76,9 +84,9 @@ pub struct QemuConfig {
     /// `-device <dev>` to suppress that default and attach the
     /// requested device instead. When `dev` contains "gl", the
     /// display becomes GL-capable automatically (no extra flag):
-    /// windowed `-display sdl,gl=on` (combined with
-    /// `show-cursor=on` under `--no-grab`), or headless
-    /// `-display egl-headless,gl=on`. The headless GL shape is
+    /// windowed `-display sdl,gl=on` (same shape under `--no-grab`
+    /// — see `sdl_grab`), or headless `-display egl-headless,gl=on`.
+    /// The headless GL shape is
     /// required, not cosmetic: under `-display none` a
     /// virtio-gpu-gl/vga-gl device fails QEMU realize ("The
     /// display backend does not have OpenGL support enabled"),
@@ -268,8 +276,7 @@ impl QemuConfig {
     /// `sdl,gl=on`, headless `egl-headless,gl=on` — while the
     /// default (no vga_device) and non-GL headless shapes stay
     /// `none`/`sdl`. `--no-grab` only affects the windowed SDL
-    /// shape: egl-headless has no grab/cursor concepts (and the
-    /// usb-tablet is gated on `!headless` in `build_args`).
+    /// shape: egl-headless has no grab/cursor concepts.
     /// True iff this config takes the `-display egl-headless,gl=on`
     /// shape: headless with a GL-capable `vga_device`. Single
     /// predicate shared by `display_arg` and `vnc_screendump_port`
@@ -332,14 +339,15 @@ impl QemuConfig {
             "egl-headless,gl=on".to_string()
         } else if self.headless {
             "none".to_string()
-        } else if gl_display && self.sdl_grab {
-            "sdl,gl=on".to_string()
         } else if gl_display {
-            "sdl,gl=on,show-cursor=on".to_string()
-        } else if self.sdl_grab {
-            "sdl".to_string()
+            // `--no-grab` (sdl_grab=false) emits the same shape:
+            // show-cursor=on + click-to-grab drops mouse button
+            // events in QEMU 11.1/11.2 Windows builds (live-proven
+            // 2026-12-12); the standard relative-mouse shape is the
+            // one whose clicks reliably reach the guest.
+            "sdl,gl=on".to_string()
         } else {
-            "sdl,show-cursor=on".to_string()
+            "sdl".to_string()
         }
     }
 
@@ -456,18 +464,6 @@ impl QemuConfig {
                     args.push(format!("{other},audiodev=snd0"));
                 }
             }
-        }
-        if !self.headless && !self.sdl_grab {
-            // Absolute pointer for --no-grab: with a tablet present
-            // SDL uses absolute positioning and never enters the
-            // relative-mouse grab (Ctrl+Alt+G) mode. The tablet
-            // needs a USB host controller on the bus first
-            // (qemu-xhci; dummy-verified: bare usb-tablet fails with
-            // "No 'usb-bus' bus found for device 'usb-tablet'").
-            args.push("-device".to_string());
-            args.push("qemu-xhci".to_string());
-            args.push("-device".to_string());
-            args.push("usb-tablet".to_string());
         }
         args
     }
@@ -619,9 +615,10 @@ fn configure_qemu_stdio(_cmd: &mut Command) {}
 /// launching an 8192 MiB guest) without ever refusing a spawn.
 pub const DEFAULT_RAM_GUARD_MARGIN_MB: u64 = 4096;
 
-/// Host physical RAM snapshot for the RAM guard, in MiB. Gathered by
-/// `host_ram` from sysinfo (which reports bytes); tests construct it
-/// directly so the guard logic needs no sysinfo mock.
+/// Host memory snapshot for the RAM guard, in MiB. Physical figures
+/// come from `host_ram` via sysinfo; `commit_available_mb` (Windows
+/// only) from `commit_available_mb` via `GlobalMemoryStatusEx`. Tests
+/// construct it directly so the guard logic needs no sysinfo mock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostRam {
     /// Total physical RAM in MiB.
@@ -631,6 +628,18 @@ pub struct HostRam {
     /// Windows the standby+free+zero lists, so cached/standby pages
     /// do not masquerade as pressure).
     pub available_mb: u64,
+    /// Commit headroom in MiB: what the OS will still grant against
+    /// the commit limit (pagefile + RAM). `None` off Windows or when
+    /// `GlobalMemoryStatusEx` fails — the guard then falls back to
+    /// physical-only, exactly as before. This is the figure a QEMU
+    /// `-m` allocation actually draws from: the host once had 2.6 GiB
+    /// physical free but only 1.6 GiB commit free, and QEMU died
+    /// with `cannot set up guest memory 'pc.ram'` for a 2048 MiB
+    /// guest while the physical-only guard merely warned. With a
+    /// large pagefile, physical pressure alone is a paging slowdown
+    /// (advisory NOTE), never a spawn blocker — commit is the
+    /// verdict's input whenever it is known.
+    pub commit_available_mb: Option<u64>,
 }
 
 /// Verdict of the pure RAM-guard predicate (`ram_guard_verdict`).
@@ -679,9 +688,10 @@ fn ram_guard_margin(cfg: &QemuConfig) -> (u64, bool) {
 /// Read host total/available RAM via sysinfo, cheaply: `System::new()`
 /// plus `refresh_memory()` only (no process/CPU/disk enumeration like
 /// probe's `System::new_all()` — see `probe::recommended_accel_only`
-/// for why non-probe paths avoid `new_all`). `None` when sysinfo
-/// reports no total (unsupported/broken): the guard then fails open
-/// with a step note rather than blocking every launch.
+/// for why non-probe paths avoid `new_all`). Plus the Windows commit
+/// headroom via `commit_available_mb` (`None` elsewhere). `None` when
+/// sysinfo reports no total (unsupported/broken): the guard then
+/// fails open with a step note rather than blocking every launch.
 fn host_ram() -> Option<HostRam> {
     let mut sys = sysinfo::System::new();
     sys.refresh_memory();
@@ -692,7 +702,46 @@ fn host_ram() -> Option<HostRam> {
     Some(HostRam {
         total_mb,
         available_mb: sys.available_memory() / (1024 * 1024),
+        commit_available_mb: commit_available_mb(),
     })
+}
+
+/// Windows commit headroom in MiB via raw `GlobalMemoryStatusEx`
+/// (kernel32, no new crate deps): `ullAvailPageFile` is uncommitted
+/// memory — commit limit minus current commit charge — the pool a QEMU
+/// `-m` allocation draws from on Windows. `None` when the call fails
+/// (fail open: the guard then uses physical available only). Off
+/// Windows there is no commit charge to measure, so always `None` and
+/// the behavior is unchanged.
+#[cfg(windows)]
+fn commit_available_mb() -> Option<u64> {
+    #[repr(C)]
+    #[derive(Default)]
+    struct MemoryStatusEx {
+        dw_length: u32,
+        dw_memory_load: u32,
+        _ull_total_phys: u64,
+        _ull_avail_phys: u64,
+        _ull_total_page_file: u64,
+        ull_avail_page_file: u64,
+        _rest: [u64; 3],
+    }
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(lpbuffer: *mut MemoryStatusEx) -> i32;
+    }
+    let mut status = MemoryStatusEx {
+        dw_length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        ..MemoryStatusEx::default()
+    };
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+        return None;
+    }
+    Some(status.ull_avail_page_file / (1024 * 1024))
+}
+
+#[cfg(not(windows))]
+fn commit_available_mb() -> Option<u64> {
+    None
 }
 
 /// RAM-guard check run by every spawning entry point immediately before
@@ -700,11 +749,18 @@ fn host_ram() -> Option<HostRam> {
 /// returns `io::Result<Child>` and owns no step list, while the
 /// callers own the `steps` evidence joined into summaries/errors —
 /// same split as the "launching" step each caller already pushes).
-/// Always pushes a `host RAM: total X GiB, available Y GiB; guest Z MiB`
-/// step when `host` is known; pushes a WARNING step in warn-only mode
-/// below guest+margin and continues; in strict mode (`--ram-guard-gb`)
-/// instead returns `Err(refusal)` (the info step is already pushed, so
-/// callers join `steps` + refusal exactly like the loadvm refusal).
+/// Always pushes a `host RAM: total X GiB, physical free Y GiB, commit
+/// free Z GiB; guest N MiB` step when `host` is known (the commit
+/// figure only when measurable). The warn/refuse verdict runs on the
+/// spawn constraint — commit headroom when known (QEMU's `-m` draws
+/// from the commit pool; physical pressure alone only pages the
+/// guest), physical available otherwise. Warn-only mode below
+/// guest+margin pushes a WARNING step and continues; strict mode
+/// (`--ram-guard-gb`) instead returns `Err(refusal)` (the info step
+/// is already pushed, so callers join `steps` + refusal exactly like
+/// the loadvm refusal). When commit is known and ample but physical
+/// free is below guest+margin, an extra NOTE step says the guest RAM
+/// will be pagefile-backed (paging slowdown; spawn still fine).
 /// `host: None` (sysinfo unavailable) pushes a skipped note and passes
 /// — fail open, documented in `host_ram`. `host` is a parameter so
 /// tests inject synthetic values (no sysinfo mock needed).
@@ -721,33 +777,91 @@ fn ram_guard_check(
     };
     let guest_mb = u64::from(cfg.memory_mb);
     let (margin_mb, strict) = ram_guard_margin(cfg);
-    steps.push(format!(
-        "host RAM: total {:.1} GiB, available {:.1} GiB; guest {} MiB",
-        host.total_mb as f64 / 1024.0,
-        host.available_mb as f64 / 1024.0,
-        guest_mb
-    ));
-    match ram_guard_verdict(host.available_mb, guest_mb, margin_mb, strict) {
-        RamGuardVerdict::Ok => Ok(()),
-        RamGuardVerdict::Warn => {
-            steps.push(format!(
-                "WARNING: host available RAM ({:.1} GiB) may pressure other applications: \
-                 below guest {} MiB + {} MiB margin; consider freeing RAM or lowering --memory",
-                host.available_mb as f64 / 1024.0,
-                guest_mb,
-                margin_mb
-            ));
+    // The spawn constraint: QEMU's `-m` allocation draws from the
+    // commit pool (pagefile + RAM) on Windows — that is the ceiling
+    // the `cannot set up guest memory 'pc.ram'` failure hits. Physical
+    // pressure alone never blocks a spawn; it only pages the guest
+    // (advisory NOTE below). Commit unknown (non-Windows / FFI
+    // failure) → physical drives the verdict, exactly as before.
+    let (spawn_mb, commit_known) = match host.commit_available_mb {
+        Some(commit_mb) => (commit_mb, true),
+        None => (host.available_mb, false),
+    };
+    if commit_known {
+        steps.push(format!(
+            "host RAM: total {:.1} GiB, physical free {:.1} GiB, commit free {:.1} GiB; guest {} MiB",
+            host.total_mb as f64 / 1024.0,
+            host.available_mb as f64 / 1024.0,
+            spawn_mb as f64 / 1024.0,
+            guest_mb
+        ));
+    } else {
+        steps.push(format!(
+            "host RAM: total {:.1} GiB, physical free {:.1} GiB; guest {} MiB",
+            host.total_mb as f64 / 1024.0,
+            host.available_mb as f64 / 1024.0,
+            guest_mb
+        ));
+    }
+    match ram_guard_verdict(spawn_mb, guest_mb, margin_mb, strict) {
+        RamGuardVerdict::Ok => {
+            if commit_known && host.available_mb < guest_mb.saturating_add(margin_mb) {
+                steps.push(format!(
+                    "NOTE: host physical RAM free ({:.1} GiB) is below guest {} MiB + {} MiB \
+                     margin; guest RAM will be backed largely by the pagefile — expect paging \
+                     slowdown (commit free {:.1} GiB is sufficient to spawn)",
+                    host.available_mb as f64 / 1024.0,
+                    guest_mb,
+                    margin_mb,
+                    spawn_mb as f64 / 1024.0
+                ));
+            }
             Ok(())
         }
-        RamGuardVerdict::Refuse => Err(format!(
-            "refusing to spawn QEMU: host available RAM ({} MiB) is below guest \
-             {} MiB + --ram-guard-gb {} GiB margin ({} MiB); free host RAM, lower \
-             --memory, or lower --ram-guard-gb and retry",
-            host.available_mb,
-            guest_mb,
-            cfg.ram_guard_gb.unwrap_or(0),
-            margin_mb
-        )),
+        RamGuardVerdict::Warn => {
+            if commit_known {
+                steps.push(format!(
+                    "WARNING: host commit free ({:.1} GiB) is below guest {} MiB + {} MiB \
+                     margin; QEMU draws guest RAM from commit (pagefile + RAM) — consider \
+                     freeing commit (close apps, grow pagefile) or lowering --memory",
+                    spawn_mb as f64 / 1024.0,
+                    guest_mb,
+                    margin_mb
+                ));
+            } else {
+                steps.push(format!(
+                    "WARNING: host available RAM ({:.1} GiB) may pressure other applications: \
+                     below guest {} MiB + {} MiB margin; consider freeing RAM or lowering --memory",
+                    spawn_mb as f64 / 1024.0,
+                    guest_mb,
+                    margin_mb
+                ));
+            }
+            Ok(())
+        }
+        RamGuardVerdict::Refuse => {
+            if commit_known {
+                Err(format!(
+                    "refusing to spawn QEMU: host commit free ({} MiB) is below guest \
+                     {} MiB + --ram-guard-gb {} GiB margin ({} MiB); free commit (close apps, \
+                     grow pagefile), lower --memory, or lower --ram-guard-gb and retry",
+                    spawn_mb,
+                    guest_mb,
+                    cfg.ram_guard_gb.unwrap_or(0),
+                    margin_mb
+                ))
+            } else {
+                Err(format!(
+                    "refusing to spawn QEMU: host available RAM ({} MiB) is below guest \
+                     {} MiB + --ram-guard-gb {} GiB margin ({} MiB); free host RAM, lower \
+                     --memory, or lower --ram-guard-gb and retry",
+                    spawn_mb,
+                    guest_mb,
+                    cfg.ram_guard_gb.unwrap_or(0),
+                    margin_mb
+                ))
+            }
+        }
     }
 }
 
@@ -4163,23 +4277,28 @@ mod tests {
 
     #[test]
     fn args_respect_sdl_grab_off() {
-        // --no-grab: no SDL relative-mouse capture. QEMU 11.1 has no
-        // grab= display property (dummy launches reject it), so the
-        // shape is show-cursor + an absolute usb-tablet pointer.
+        // --no-grab is now a deprecated no-op: the same plain
+        // `-display sdl` shape as grab mode (click-to-grab,
+        // Ctrl+Alt+G release, relative PS/2 mouse — clicks reach the
+        // guest as taps). Both seamless-cursor variants are broken in
+        // QEMU 11.1/11.2 Windows builds: the usb-tablet soft-grab
+        // drops BUTTON events for absolute devices (live-proven
+        // 2026-12-12: motion reached the guest, zero button events),
+        // and show-cursor=on + click-to-grab kills button delivery
+        // too (same day: BTN_MOUSE never arrived with show-cursor;
+        // without it, click 1 grabs and click 2+ arrive as taps).
         let cfg = QemuConfig {
             headless: false,
             sdl_grab: false,
             ..QemuConfig::default()
         };
         let joined = cfg.build_args().join(" ");
+        assert!(joined.contains("-display sdl "), "args: {joined}");
+        assert!(!joined.contains("show-cursor"), "args: {joined}");
         assert!(
-            joined.contains("-display sdl,show-cursor=on"),
+            !joined.contains("usb-tablet") && !joined.contains("qemu-xhci"),
             "args: {joined}"
         );
-        assert!(joined.contains("-device usb-tablet"), "args: {joined}");
-        // The tablet needs a USB host controller first (bare
-        // usb-tablet fails: "No 'usb-bus' bus found").
-        assert!(joined.contains("-device qemu-xhci"), "args: {joined}");
         let grabbed = QemuConfig {
             headless: false,
             ..QemuConfig::default()
@@ -4333,7 +4452,10 @@ mod tests {
     }
 
     #[test]
-    fn args_vga_gl_windowed_no_grab_combines_display_properties() {
+    fn args_vga_gl_windowed_no_grab_is_plain_gl_shape() {
+        // --no-grab no longer adds show-cursor=on (button events die
+        // with it in QEMU 11.1/11.2 Windows builds — live-proven
+        // 2026-12-12); the GL windowed shape is identical either way.
         let cfg = QemuConfig {
             headless: false,
             sdl_grab: false,
@@ -4341,12 +4463,8 @@ mod tests {
             ..QemuConfig::default()
         };
         let joined = cfg.build_args().join(" ");
-        assert!(
-            joined.contains("-display sdl,gl=on,show-cursor=on"),
-            "args: {joined}"
-        );
-        assert!(joined.contains("gl=on"), "args: {joined}");
-        assert!(joined.contains("show-cursor=on"), "args: {joined}");
+        assert!(joined.contains("-display sdl,gl=on "), "args: {joined}");
+        assert!(!joined.contains("show-cursor"), "args: {joined}");
     }
 
     #[test]
@@ -4771,6 +4889,7 @@ mod tests {
         let host = Some(HostRam {
             total_mb: 32768,
             available_mb: 10000,
+            commit_available_mb: None,
         });
         // Default (ram_guard_gb=None): warn-only with the 4 GiB margin
         // (10000 < 8192 + 4096): info + WARNING steps, spawn allowed.
@@ -4783,7 +4902,7 @@ mod tests {
         assert!(verdict.is_ok(), "warn-only must not refuse: {verdict:?}");
         assert_eq!(steps.len(), 2, "steps: {steps:?}");
         assert!(
-            steps[0].contains("host RAM: total 32.0 GiB, available 9.8 GiB; guest 8192 MiB"),
+            steps[0].contains("host RAM: total 32.0 GiB, physical free 9.8 GiB; guest 8192 MiB"),
             "info step: {}",
             steps[0]
         );
@@ -4827,6 +4946,7 @@ mod tests {
         let host = Some(HostRam {
             total_mb: 32768,
             available_mb: 12288,
+            commit_available_mb: None,
         });
         let mut steps = Vec::new();
         assert!(ram_guard_check(&cfg, host, &mut steps).is_ok());
@@ -4843,6 +4963,86 @@ mod tests {
         assert!(ram_guard_check(&cfg, None, &mut steps).is_ok());
         assert_eq!(steps.len(), 1, "steps: {steps:?}");
         assert!(steps[0].contains("RAM guard skipped"), "steps: {steps:?}");
+    }
+
+    #[test]
+    fn ram_guard_commit_bound_reproduces_pc_ram_failure() {
+        use super::{ram_guard_check, HostRam};
+        // The repro: 2.6 GiB physical free but only 1.6 GiB commit free.
+        // A 2048 MiB guest passes a physical-only view but QEMU's
+        // allocation dies at the commit ceiling ("cannot set up guest
+        // memory 'pc.ram'"). Commit is the spawn constraint: strict
+        // refuses on it and the info line names both figures.
+        let host = Some(HostRam {
+            total_mb: 32768,
+            available_mb: 2600,
+            commit_available_mb: Some(1600),
+        });
+        let cfg = QemuConfig {
+            memory_mb: 2048,
+            ram_guard_gb: Some(0),
+            ..QemuConfig::default()
+        };
+        let mut steps = Vec::new();
+        let refusal = ram_guard_check(&cfg, host, &mut steps).expect_err("commit-bound must refuse");
+        assert!(refusal.contains("refusing to spawn QEMU"), "refusal: {refusal}");
+        assert!(
+            refusal.contains("host commit free (1600 MiB)"),
+            "refusal: {refusal}"
+        );
+        assert_eq!(steps.len(), 1, "info step precedes refusal: {steps:?}");
+        assert!(
+            steps[0].contains("physical free 2.5 GiB, commit free 1.6 GiB"),
+            "info step: {}",
+            steps[0]
+        );
+        // Warn-only mode: same numbers warn (not refuse), naming commit.
+        let cfg = QemuConfig {
+            memory_mb: 2048,
+            ..QemuConfig::default()
+        };
+        let mut steps = Vec::new();
+        assert!(ram_guard_check(&cfg, host, &mut steps).is_ok());
+        assert!(steps[0].contains("commit free 1.6 GiB"), "info step: {}", steps[0]);
+        assert!(
+            steps[1].contains("WARNING: host commit free"),
+            "warning step: {}",
+            steps[1]
+        );
+    }
+
+    #[test]
+    fn ram_guard_physical_tight_commit_ample_is_advisory_not_refusal() {
+        use super::{ram_guard_check, HostRam};
+        // The pagefile-backed case (E:\pagefile.sys 32 GiB): physical
+        // free below guest+margin, commit ample. The guest spawns fine
+        // and its RAM pages — a NOTE says so; neither warn-only nor
+        // strict refuses, and no WARNING fires.
+        let host = Some(HostRam {
+            total_mb: 32768,
+            available_mb: 1900,
+            commit_available_mb: Some(50000),
+        });
+        let cfg = QemuConfig {
+            memory_mb: 3072,
+            ..QemuConfig::default()
+        };
+        let mut steps = Vec::new();
+        assert!(ram_guard_check(&cfg, host, &mut steps).is_ok());
+        assert_eq!(steps.len(), 2, "steps: {steps:?}");
+        assert!(steps[1].contains("NOTE: host physical RAM free"), "note step: {}", steps[1]);
+        assert!(steps[1].contains("pagefile"), "note step: {}", steps[1]);
+        // Strict (--ram-guard-gb 0): commit 50000 ≥ guest 3072 + 0 →
+        // still spawns; the NOTE is the only extra signal.
+        let cfg = QemuConfig {
+            memory_mb: 3072,
+            ram_guard_gb: Some(0),
+            ..QemuConfig::default()
+        };
+        let mut steps = Vec::new();
+        assert!(ram_guard_check(&cfg, host, &mut steps).is_ok());
+        assert_eq!(steps.len(), 2, "steps: {steps:?}");
+        assert!(steps[1].contains("NOTE"), "note step: {}", steps[1]);
     }
 
     #[test]

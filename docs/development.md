@@ -14,10 +14,11 @@ cargo run -- smoke --window   # same, with an SDL window
 cargo run -- help             # full CLI usage text
 ```
 
-README records the release build as `zero-sail.exe` (~5 MB, tests
-7/7) — see [Packaging (planned)](../README.md#packaging-planned),
-which also covers what is *not* built yet (icon, installer, first-run
-UX; all still planned, not implemented).
+README records the release build as `zero-sail.exe` (~5 MB) — see
+[Packaging](../README.md#packaging), which covers what is implemented
+(first-run UX: `zero-sail setup` + `zero-sail checkpoint`, in
+`src/launcher.rs`) and what is *not* built yet (icon, installer,
+release process; still planned).
 
 Guest runs follow the prep-then-run pattern; the full command list
 (Bliss variants, snapshot examples, `--rounds`) is in
@@ -38,19 +39,22 @@ then `cargo run -- boot-android [--guest ...]` or
 | `src/main.rs` | CLI: subcommand dispatch, flag parsing, per-subcommand `QemuConfig` defaults, `--guest` profiles. |
 | `src/probe.rs` | Phase 0 hardware/OS probe and the pure, unit-tested `recommend_accel()`. |
 | `src/supervisor.rs` | QEMU location/args (`QemuConfig::build_args`), QMP client, serial socket, adb driving (`AndroidSession`), `boot-linux`/`boot-android`/`fgo-test` flows, data-disk formatter trigger, snapshot hooks, in-harness diagnostics. |
+| `src/launcher.rs` | Phase 5 first-run UX: the `setup` prereq/guest-prep/splits wizard and `checkpoint save/list/restore` (disk-file checkpoints with sha256 records; see [packaging.md](packaging.md)). |
 | `tools/pcdump/` | Separate small Rust crate: SEIZE-based PC/stack sampler that runs *in the guest* (static musl build; see [troubleshooting.md](troubleshooting.md#diagnostic-tooling-pointers)). Not part of the main binary. |
 | `scripts/prepare-linux-smoke.py` | Fetches the tiny Alpine/BusyBox guest into `images/`; the same initramfs doubles as the one-shot data-disk formatter. Also houses the APK fetch helpers reused by the strace prep. |
 | `scripts/prepare-android.py` | Android-x86 9.0-r2 ISO + kernel/initrd, plus the Houdini 9 sfs. |
 | `scripts/prepare-bliss.py` | Bliss 15.9.2 (default) / 16.9.7 (`--version 16`) ISO + kernel/initrd. |
 | `scripts/prepare-strace-guest.py` | In-guest strace/eu-stack tools + libs into `images/strace-guest/`. |
+| `scripts/input-probe.ps1` | Host-side window-input probe (PowerShell 5.1): finds the QEMU SDL window by title, synthesizes clicks/drags/keys via SendInput, verifies with before/after pixel diffs (see [troubleshooting.md](troubleshooting.md#clicks-in-the-sdl-window-do-not-reach-the-guest)). |
 | `images/` | All generated/downloaded/user-supplied runtime files (gitignored, below). |
 | `target/` | Cargo build output (gitignored). |
 
 The `scripts/prepare-*.py` are **host-side prep only**: Python
 (stdlib, using `curl` when available) run manually before a guest
-boot. They are not embedded in or invoked by `zero-sail.exe`; the
-planned packaging flow would automate them later (README,
-[Packaging (planned)](../README.md#packaging-planned)).
+boot. They are not embedded in `zero-sail.exe`; `zero-sail setup`
+offers to run the profile's prep script (2026-12-12), and the planned
+packaging flow would automate prep further (README,
+[Packaging](../README.md#packaging)).
 
 ## `images/` policy
 

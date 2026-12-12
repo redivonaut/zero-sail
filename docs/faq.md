@@ -104,7 +104,7 @@ Two practical consequences:
 
 No. Downloaded assets are version-locked to the game build they
 were downloaded for (the README
-[packaging notes](../README.md#packaging-planned) state this
+[packaging notes](../README.md#packaging) state this
 explicitly), and a snapshot holds the disk — including the game
 data — exactly as it was at capture time. After a game update the
 recorded guidance is: redo the install/download on the new build,
@@ -168,5 +168,5 @@ the publisher, so any use is with your own account/APK at your own
 risk. Full statement: [README non-goals](../README.md#non-goals).
 Release packaging is also undecided — there is no released build,
 icon or installer yet; see
-[README packaging (planned)](../README.md#packaging-planned) and
+[README packaging](../README.md#packaging) and
 [CHANGELOG.md](../CHANGELOG.md).
