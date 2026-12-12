@@ -2233,31 +2233,48 @@ fn fatal_game_signature_present(s: &AndroidSession, tombstone_baseline: &str) ->
 /// to the screendumps; returns a one-line summary for the step log.
 /// Best-effort: permission denials are recorded in the files, not fatal.
 /// Needs adb root (or permissive SELinux) for other-uid processes.
+/// One batched shell (pidof + status + rollup + full maps, split host-side
+/// on the ZS-*-BEGIN markers) at the old maps-sized 30 s timeout replaces
+/// four sequential shells; a failed shell writes neither file.
 fn capture_smaps(s: &AndroidSession, dir: &Path, label: &str) -> String {
-    let pid = s
-        .adb_shell("pidof com.aniplex.fategrandorder", Duration::from_secs(10))
-        .map(|o| o.split_whitespace().next().unwrap_or("").to_string())
-        .unwrap_or_default();
+    let out = s.adb_shell(
+        "p=$(pidof com.aniplex.fategrandorder); p=${p%% *}; echo ZS-PID-BEGIN; echo $p; echo ZS-STATUS-BEGIN; grep -E 'VmSize|VmRSS|VmData|VmStk|Threads' /proc/$p/status 2>&1; echo ZS-SMAPS-BEGIN; head -20 /proc/$p/smaps_rollup 2>&1; echo ZS-MAPS-BEGIN; cat /proc/$p/maps 2>&1",
+        Duration::from_secs(30),
+    );
+    let Some(out) = out else {
+        return format!("smaps[{label}]: capture failed");
+    };
+    // Whole-line markers only: a maps/status/rollup line starts with a hex
+    // address range or a `Key:` field, so it can never equal a marker.
+    let mut pid_text = String::new();
+    let mut status = String::new();
+    let mut rollup = String::new();
+    let mut maps = String::new();
+    // 0 = preamble (dropped), 1 = pid, 2 = status, 3 = rollup, 4 = maps.
+    let mut section = 0;
+    for line in out.lines() {
+        match line.trim() {
+            "ZS-PID-BEGIN" => section = 1,
+            "ZS-STATUS-BEGIN" => section = 2,
+            "ZS-SMAPS-BEGIN" => section = 3,
+            "ZS-MAPS-BEGIN" => section = 4,
+            _ => {
+                let buf = match section {
+                    1 => &mut pid_text,
+                    2 => &mut status,
+                    3 => &mut rollup,
+                    4 => &mut maps,
+                    _ => continue,
+                };
+                buf.push_str(line);
+                buf.push('\n');
+            }
+        }
+    }
+    let pid = pid_text.split_whitespace().next().unwrap_or("").to_string();
     if pid.is_empty() {
         return format!("smaps[{label}]: no game pid");
     }
-    let status = s
-        .adb_shell(
-            &format!(
-                "grep -E 'VmSize|VmRSS|VmData|VmStk|Threads' /proc/{pid}/status 2>&1"
-            ),
-            Duration::from_secs(15),
-        )
-        .unwrap_or_default();
-    let rollup = s
-        .adb_shell(
-            &format!("head -20 /proc/{pid}/smaps_rollup 2>&1"),
-            Duration::from_secs(20),
-        )
-        .unwrap_or_default();
-    let maps = s
-        .adb_shell(&format!("cat /proc/{pid}/maps 2>&1"), Duration::from_secs(30))
-        .unwrap_or_default();
     let _ = std::fs::write(
         dir.join(format!("fgo-smaps-{label}.txt")),
         format!("{status}\n{rollup}"),
