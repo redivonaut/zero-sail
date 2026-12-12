@@ -173,10 +173,18 @@ evidence is not restated — see
   (versions `LIBDL_ANDROID`+`LIBC_N`) is built as fallback. Fresh
   data disk per variant: `enable_nativebridge` short-circuits on an
   existing `/system/lib/libhoudini.so` and never remounts.
-- **Status:** versym variant under live test 2026-12-11 — **verdict
-  TODO**. Watchlist if dlopen passes: CPU-feature gating (R3),
-  callback-struct skew (expected benign, append-only v6→v4),
-  `tcbxa/tcbxs/xstdata` ENOENT loops.
+- **Status (updated 2026-12-11, versym live test):** dlopen fixed —
+  `Found /system/lib/libhoudini.so version 6` + `Initialize library
+  (version: 12.0.0a_y.38818.m RELEASE)... successfully`. FGO spawns and
+  Java/Firebase initializes, then main thread SIGSEGV (SEGV_MAPERR,
+  fault addr 0x0, `eip=0x0`, single-frame backtrace) ~230 ms later at
+  first ARM native load; deterministic on every spawn; no
+  `Expected CPU feature` lines. (The run's supervisor "OK: Rank A"
+  verdict was a heuristic artifact — foreground was the Application
+  Error dialog; the game crashed.) Next steps: extras variant
+  seeding `tcbxa/tcbxs/xstdata`, and identifying the null callback
+  slot Houdini 12 calls through the A9 libnb v4 mediator / A9 ART
+  runtime callbacks — **verdict TODO**.
 - **See also:** README Android-x86 post-disclaimer stall (Transplant 2).
 
 ## Diagnostic tooling pointers

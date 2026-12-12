@@ -151,7 +151,13 @@ game, but it never advances. Evidence (Houdini 9):
   version-tagged `LIBDL_ANDROID`/`LIBC_N` in Houdini 12 vs
   `LIBC_PLATFORM` in A9 — bionic requires an exact versym match. A
   `patched+versym` variant (3-byte `.gnu.version` rewrite) is built
-  and under live test — **verdict TODO** (see troubleshooting).
+  and live-tested 2026-12-11: **bridge now initializes** (`Found
+  version 6`, `Initialize library 12.0.0a_y... successfully`) and FGO
+  starts (Java/Firebase init), but the process SIGSEGVs through a null
+  pointer (`eip=0`, SEGV_MAPERR) ~230 ms later at first ARM native
+  load — deterministic on every spawn. Next: extras variant
+  (`tcbxa/tcbxs/xstdata` seeded) + null-callback-slot identification
+  (**verdict TODO**, see troubleshooting).
 - Conclusion: a local wait, most consistent with an async-load completion
   signal (futex/atomic) lost under Houdini 9 vs Unity 6000.0.68f1 — a
   translator incompatibility, not a network problem. (Play Asset Delivery
