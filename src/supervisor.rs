@@ -876,7 +876,7 @@ pub fn run_linux_boot(
 /// Returns (exit status, stdout+stderr) or None if it timed out / failed to start.
 /// Output goes to temp files (not pipes) so a chatty child (e.g. `logcat -d`)
 /// can't deadlock on a full pipe buffer while we poll try_wait.
-fn run_with_timeout(
+pub(crate) fn run_with_timeout(
     cmd: &mut Command,
     timeout: Duration,
 ) -> Option<(std::process::ExitStatus, String)> {
@@ -919,7 +919,9 @@ fn run_with_timeout(
                     let _ = std::fs::remove_file(&err_path);
                     return None;
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                // 15 ms poll: ~200 spawns/run means the old 100 ms
+                // quantization added ~50 ms average overshoot each.
+                std::thread::sleep(Duration::from_millis(15));
             }
             Err(_) => {
                 let _ = std::fs::remove_file(&out_path);
@@ -2983,9 +2985,12 @@ pub fn run_fgo_test(
                     out.trim().replace('\n', " ")
                 ));
             }
-            s.suppress_diag_resend = false;
         }
     }
+    // Reset unconditionally: the suppress above is set BEFORE the pid
+    // check, so an empty pid (game crashed) must not leave the 60 s
+    // diag resend (network repair) suppressed for the rest of the run.
+    s.suppress_diag_resend = false;
 
     if s.serial_diag_sent {
     } else {
@@ -3229,9 +3234,11 @@ pub fn run_fgo_test(
                     out.trim().replace('\n', " ")
                 ));
             }
-            s.suppress_diag_resend = false;
         }
     }
+    // Unconditional reset (see first stall-snapshot block): an empty
+    // pid must not leave diag resends suppressed for the rest of the run.
+    s.suppress_diag_resend = false;
 
     } else if !fatal_early_exit {
         s.steps.push("skipping stall snapshot2: no guest serial shell (diag never sent)".to_string());

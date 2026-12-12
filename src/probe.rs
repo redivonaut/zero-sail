@@ -111,22 +111,21 @@ fn enrich_disk_kinds(disks: &mut [DiskInfo]) {
     const SCRIPT: &str = r##"$media = @{}; Get-PhysicalDisk | ForEach-Object { $media[$_.FriendlyName.Trim()] = $_.MediaType }; $modelByIndex = @{}; Get-CimInstance Win32_DiskDrive | ForEach-Object { $modelByIndex[[int]$_.Index] = $_.Model.Trim() }; Get-CimInstance Win32_LogicalDiskToPartition | ForEach-Object { $part = $_.Antecedent.DeviceID; $drive = $_.Dependent.DeviceID; if ($part -match 'Disk #(\d+),') { $model = $modelByIndex[[int]$Matches[1]]; $kind = $media[$model]; if ($kind) { "$drive`t$kind" } } }"##;
     let mut cmd = std::process::Command::new("powershell");
     cmd.args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT]);
-    // This fn is Windows-only: CREATE_NO_WINDOW keeps powershell.exe
-    // from flashing a console window when the parent is windowed.
-    // `.output()` already pipes stdout/stderr, so nothing is lost.
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    let Ok(out) = cmd.output()
+    // Bounded (10 s) via the supervisor's timeout runner, which also
+    // applies CREATE_NO_WINDOW on Windows: a hung CIM query must not
+    // stall every subcommand's startup (the old unbounded `.output()`
+    // could hang forever). Best-effort as before: any failure or
+    // non-zero exit leaves the disk kinds untouched.
+    let Some((status, text)) =
+        crate::supervisor::run_with_timeout(&mut cmd, std::time::Duration::from_secs(10))
     else {
         return;
     };
-    if !out.status.success() {
+    if !status.success() {
         return;
     }
     let mut by_mount: std::collections::HashMap<String, String> = Default::default();
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
+    for line in text.lines() {
         let mut fields = line.split('\t');
         if let (Some(drive), Some(kind)) = (fields.next(), fields.next()) {
             let kind = kind.trim().to_uppercase();
