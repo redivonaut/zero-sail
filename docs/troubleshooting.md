@@ -128,6 +128,13 @@ evidence is not restated — see
   **NOT LAUNCHED**) — smp ruled out as a VA lever.
 - **Diagnostic:** The harness's smaps captures (below) record VmSize/
   RSS at 45 s / drive / late points, which is how this was confirmed.
+- **Low-RAM follow-ups:** cmdline props ruled out 2026-12-11 (R4c, see
+  the README Bliss 15 section). Initrd prop injection (R5, same day)
+  **FAILED, ruled out**: `ro.config.low_ram=true` landed live via
+  outer-init bind-mounts of build.prop copies, yet the title-load abort
+  was identical (`malloc(16777240)` → `bad_alloc`, VmSize 45 s
+  3,978,444 kB). Low-RAM mode is not a VA lever here; the patched-ISO
+  variant of the same prop is redundant.
 
 ## Android-x86 Houdini stall signature (zero syscalls)
 
@@ -185,20 +192,33 @@ evidence is not restated — see
   2026-12-11: FAILED, identical crash** (`Found version 6` →
   tombstone ~90 ms after spawn) — seeding Houdini 9
   `tcbxa/tcbxs/xstdata` does not fix it; tcbx absence ruled out.
-  Next: identify the null callback slot Houdini 12 calls through the
-  A9 libnb v4 mediator / A9 ART runtime callbacks, and/or mediate
-  with A12 libnb — **verdict TODO** — **updated same day:** ELF
-  analysis pinpointed unchecked `dlsym(RTLD_DEFAULT,
+  **ELF analysis** pinpointed unchecked `dlsym(RTLD_DEFAULT,
   "__loader_shared_globals")` + `call eax` sites inside libhoudini
-  (symbol absent from A9's linker). P1 diagnostic (one site patched
-  `call eax`→`xor eax,eax`) live-tested: crash **unchanged**
-  (fault 0x0, eip 0x0) → sibling site or second mechanism.
-  P1-all (all six sites) and P3 (shim `libx.so` exporting
-  `__loader_shared_globals` → zeroed buffer) built, pending live
-  verdicts (**TODO**: fault 0x420 relocates = theory confirmed).
-  Bliss 12 has no libnb (direct-load era); post-boot bind-mounts
-  cannot reach zygote (`CLONE_NEWNS`) — pre-zygote initrd binds are
-  the feasible placement channel for shim/direct variants.
+  (symbol absent from A9's linker; 6 sites). **P1 diagnostic** (one
+  site patched `call eax`→`xor eax,eax`): crash **unchanged**
+  (fault 0x0, eip 0x0). **P1-all tested 2026-12-11 evening (all six
+  sites patched): crash UNCHANGED (`eip=0`) — the
+  `__loader_shared_globals` dlsym theory is RULED OUT as the
+  executing null call.** **Shim `libx.so`** (exporting
+  `__loader_shared_globals` → zeroed buffer): v1 (sfs-root
+  placement) failed placement — dlopen `library "libx.so" not
+  found`. v2 (initrd RW-loop/overlay placeholder + post-fs bind)
+  placement VERIFIED (`/system/lib/libx.so` bound, 4,528 B; `Found
+  version 6`; `Initialize ... successfully`) — crash STILL identical
+  (`eip=0`, ~140 ms after `nbitf: getVendorNamespace()`). The globals
+  theory is dead both ways (patched out at all six sites, and
+  supplied by the shim). **Direct-load (DL) tested:** initrd bind of
+  Houdini 12 over `libnb.so` pre-zygote (bind verified, 5,832,600 B)
+  — ART accepted the v6 table (no clean reject), FGO crashed
+  IDENTICALLY (`eip=0`). **Mediation exonerated:** the fault is
+  inside Houdini 12's first-load path regardless of loader. Bliss 12
+  has no libnb (direct-load era); post-boot bind-mounts cannot reach
+  zygote (`CLONE_NEWNS`) — pre-zygote initrd binds are the feasible
+  placement channel for shim/direct variants (now proven live for
+  both). **Prime suspect now (analyst tracing, fix TBD — TODO):**
+  the `getVendorNamespace()` NULL-return chain / TCB-init gate
+  (+0x38 slot A9 ART never calls). No fix is drafted here pending
+  that trace.
 - **See also:** README Android-x86 post-disclaimer stall (Transplant 2).
 
 ## Diagnostic tooling pointers

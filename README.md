@@ -157,8 +157,16 @@ game, but it never advances. Evidence (Houdini 9):
   pointer (`eip=0`, SEGV_MAPERR) ~230 ms later at first ARM native
   load — deterministic on every spawn. The versym+extras variant
   (`tcbxa/tcbxs/xstdata` seeded from Houdini 9) crashed **identically**
-  — tcbx seeding ruled out. Next: null-callback-slot identification +
-  A12-libnb mediation (**verdict TODO**, see troubleshooting).
+  — tcbx seeding ruled out. Later variants (2026-12-11 evening) also
+  crashed identically (`eip=0`): patching all six unchecked
+  `dlsym("__loader_shared_globals")` + `call eax` sites (P1-all)
+  changed nothing, a shim `libx.so` supplying the symbol changed
+  nothing, and direct-loading Houdini 12 in place of A9 `libnb` (ART
+  accepted the v6 table; no clean reject) changed nothing. The
+  globals theory is ruled out as the executing null call, and libnb
+  mediation is exonerated for this crash — the fault sits inside
+  Houdini 12's first-load path regardless of loader (**fix TODO**, see
+  troubleshooting).
 - Conclusion: a local wait, most consistent with an async-load completion
   signal (futex/atomic) lost under Houdini 9 vs Unity 6000.0.68f1 — a
   translator incompatibility, not a network problem. (Play Asset Delivery
@@ -199,8 +207,22 @@ but the title never rendered.)
   (`images/fgo-test-R4c-lowram2/`) downloaded the current 1.37 GB set
   (server asset version had rolled to a new directory) then died at
   title load 21:02:20: UnityGfxDeviceW SIGTRAP abort (OOM path),
-  VmSize late3 3,993,708 kB (3.81 GiB). VA wall unchanged; remaining
-  channels are build.prop/initrd prop injection (see troubleshooting).
+  VmSize late3 3,993,708 kB (3.81 GiB). VA wall unchanged.
+- **Low-RAM initrd experiment (2026-12-11, R5) — FAILED / ruled out.**
+  Outer-initrd bind-mount injection of `ro.config.low_ram=true` (copies
+  of the system/product build.props, Bliss's own device.prop idiom):
+  the prop landed live (`getprop ro.config.low_ram` → `true`) — unlike
+  R4c's dead cmdline channel — yet FGO died at title load 21:23:49 with
+  the identical signature (`malloc(16777240) failed` → `std::bad_alloc`,
+  UnityGfxDeviceW SIGABRT; VmSize 45 s 3,978,444 kB, Threads 122). Low-RAM
+  mode does not move the title-load VA wall; the patched-ISO route to
+  the same prop is now redundant. Stock initrd restored after the run.
+- **Post-download R4c checkpoint (2026-12-11).** A `post-download-r4c`
+  qcow2 checkpoint (`images/checkpoints/bliss-data-post-download-r4c.qcow2`,
+  5,438,046,208 B, sha256-verified, `qemu-img check` clean) was created
+  by host-side file copy while the VM was off, since `savevm` is blocked
+  on the WHPX path — a disk-file checkpoint, not an internal snapshot.
+  No restore verdict recorded yet (**TODO**).
 
 The arm64 bundle on this guest installs, then crashes instantly
 (SIGSEGV `0xdead0000` in UnityMain).

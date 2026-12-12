@@ -81,3 +81,15 @@ and the download resumed to completion (restored connections
 recovered, per-file retry). (The unit test
 `args_include_loadvm_when_configured` in `supervisor.rs` pins that the
 hook emits no QEMU argument, unlike `--loadvm`.)
+
+**Host-side file-copy checkpoint (2026-12-11, Bliss 15 WHPX).** A
+`post-download-r4c` checkpoint
+(`images/checkpoints/bliss-data-post-download-r4c.qcow2`,
+5,438,046,208 B, sha256 `2BF63487…B9C` matching the source disk,
+`qemu-img check` clean) was created by host-side file copy while the
+VM was off, because `savevm` is migration-blocked on the WHPX path
+(see troubleshooting). This is a disk-file checkpoint, not an
+internal snapshot: it carries no VM state, is restored by copying
+the file back over the live data disk (not via `-loadvm`), and holds
+only while the server asset version is current (**restore verdict
+TODO** — not yet exercised).
