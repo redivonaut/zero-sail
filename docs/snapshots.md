@@ -2,7 +2,7 @@
 
 Zero Sail captures internal qcow2 VM snapshots (**RAM + device + disk**
 state on the guest's data disk) and can restore one instead of
-cold-booting. There are five flags, all parsed in `src/main.rs` and
+cold-booting. There are seven flags, all parsed in `src/main.rs` and
 implemented in `src/supervisor.rs`:
 
 | Flag | Kind | When it acts |
@@ -12,6 +12,8 @@ implemented in `src/supervisor.rs`:
 | `--snapshot-before-shutdown <tag>` | Supervisor hook (no QEMU arg) | `savevm <tag>` just before final shutdown — an end-of-run checkpoint (e.g. post-download state), with no settle wait. |
 | `--skip-install` (`fgo-test` only) | Supervisor hook (no QEMU arg) | Resume mode for `--loadvm`: skips `install-multiple`, the Houdini sfs push/wait, the snapshot-after-boot capture, and the monkey launch, so a restored already-running app (e.g. mid-download) is shepherded by the drive/late phases instead of being killed and relaunched. The restored logcat is preserved to `fgo-logcat-restored.txt` before the usual enlarge+clear, scoping end-of-run classification to the resumed epoch. `pm path` still verifies the package is present in the snapshot. |
 | `--no-reinstall` (`fgo-test` only) | Supervisor hook (no QEMU arg) | Install-skip for an operator-asserted persistent disk: only `adb install-multiple` is skipped — the `pm path`/package-version verify, Houdini push, bridge wait, and monkey launch all still run (unlike `--skip-install`, nothing is resumed). `--skip-install` dominates when both are given. |
+| `--setprop KEY=VALUE` (`fgo-test` only, repeatable) | Supervisor hook (no QEMU arg) | Batched `adb setprop` immediately before launch (after the bridge wait). Affects only late-bound prop readers (app-startup/zygote-fork); early/boot-time props (`ro.*`, zygote/system_server-init values) need cmdline or reboot channels instead. Malformed entries (no `=`) are ignored with a note. |
+| `--launch-unity-extra "ARGS"` (`fgo-test` only) | Supervisor hook (no QEMU arg) | Launch via `am start -e unity "ARGS"` instead of monkey (e.g. Unity player args like `-screen-quality`). Ignored under `--skip-install` (resume never relaunches). |
 
 Capture uses `savevm` sent as an HMP command over QMP
 (`human-monitor-command`), because the proper QMP snapshot-save is an

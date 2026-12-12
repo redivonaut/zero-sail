@@ -153,6 +153,24 @@ pub struct QemuConfig {
     /// the `pm path` verification instead of silently installing.
     /// Supervisor-side only: never emits a QEMU arg.
     pub no_reinstall: bool,
+    /// `fgo-test` only: `KEY=VALUE` Android properties (`--setprop`,
+    /// repeatable), applied in one batched `adb shell setprop` call
+    /// after the bridge wait, immediately before launch.
+    /// Supervisor-side only: never emits a QEMU arg. Timing: issued
+    /// after boot, these can only affect late-bound readers — code
+    /// that reads the prop at/after launch (app startup, a zygote
+    /// fork for a new process, a service polling `getprop`) — not
+    /// early-boot readers that already consumed it during
+    /// init/zygote/system_server startup (e.g. `ro.*` build props,
+    /// `persist.sys.nativebridge`, the CPU abilist), which would
+    /// need a reboot/kernel-cmdline change instead. Empty by default.
+    pub setprops: Vec<String>,
+    /// `fgo-test` only: `--launch-unity-extra ARGS` replaces the
+    /// monkey launch with
+    /// `am start -n com.aniplex.fategrandorder/jp.delightworks.Fgo.player.AndroidPlugin -e unity "ARGS"`.
+    /// Ignored (with a step note) under `skip_install`: resume never
+    /// relaunches. Supervisor-side only: never emits a QEMU arg.
+    pub launch_unity_extra: Option<String>,
 }
 
 impl Default for QemuConfig {
@@ -183,6 +201,8 @@ impl Default for QemuConfig {
             snapshot_before_shutdown: None,
             skip_install: false,
             no_reinstall: false,
+            setprops: Vec::new(),
+            launch_unity_extra: None,
         }
     }
 }
@@ -2261,7 +2281,11 @@ fn capture_smaps(s: &AndroidSession, dir: &Path, label: &str) -> String {
 /// only `install-multiple` is skipped (the `pm path`/version verify,
 /// Houdini push, bridge wait, logcat setup, and monkey launch still
 /// run); it does not imply a snapshot resume, and `--skip-install`
-/// dominates when both are set.
+/// dominates when both are set. `cfg.setprops` are applied in one
+/// batched `adb shell` call after the bridge wait and immediately
+/// before launch (late-bound props only; see the field docs), and
+/// `cfg.launch_unity_extra`, when set and not resuming, replaces
+/// the monkey launch with an `am start -e unity` launch.
 pub fn run_fgo_test(
     cfg: &QemuConfig,
     boot_timeout: Duration,
@@ -2687,12 +2711,56 @@ pub fn run_fgo_test(
             Duration::from_secs(10),
         )
         .unwrap_or_default();
+    // Pre-launch props (--setprop, repeatable): one batched shell call,
+    // after the bridge wait above and immediately before launch so
+    // late-bound readers (app startup / zygote fork) see them; early
+    // init/zygote/system_server readers already ran (see the
+    // `setprops` field docs). Runs even on --skip-install resume: the
+    // operator asked for the props, but nothing relaunches to consume
+    // startup-only ones there.
+    {
+        let valid: Vec<&String> = cfg
+            .setprops
+            .iter()
+            .filter(|p| p.split_once('=').map_or(false, |(k, _)| !k.is_empty()))
+            .collect();
+        if !valid.is_empty() {
+            let batch = valid
+                .iter()
+                .map(|p| {
+                    let (k, v) = p.split_once('=').unwrap_or((p.as_str(), ""));
+                    format!("setprop {k} {v}")
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            let _ = s.adb_shell(&batch, Duration::from_secs(15));
+            for p in &valid {
+                s.steps.push(format!("setprop (pre-launch): {p}"));
+            }
+        }
+    }
     let launch_out = if cfg.skip_install {
         // Resume mode: FGO is already running in the restored snapshot;
         // a fresh LAUNCHER intent could reset the foreground activity
         // (and with it the in-flight download). Drive taps below take
         // over from the current screen instead.
+        if cfg.launch_unity_extra.is_some() {
+            s.steps.push(
+                "--skip-install set: ignoring --launch-unity-extra (resume never relaunches)"
+                    .to_string(),
+            );
+        }
         "<skipped: --skip-install resume; game already running>".to_string()
+    } else if let Some(extra) = &cfg.launch_unity_extra {
+        // --launch-unity-extra: same preceding unlock/immersive/bridge
+        // flow, but start the Unity player activity directly with the
+        // operator's unity extra (double-quoted through adb shell).
+        let cmd = format!(
+            "am start -n com.aniplex.fategrandorder/jp.delightworks.Fgo.player.AndroidPlugin -e unity \"{extra}\""
+        );
+        s.adb_shell(&cmd, Duration::from_secs(30))
+            .map(|o| o.trim().to_string())
+            .unwrap_or_default()
     } else {
         s.adb_shell(
             "monkey -p com.aniplex.fategrandorder -c android.intent.category.LAUNCHER 1",
@@ -2701,7 +2769,14 @@ pub fn run_fgo_test(
         .map(|o| o.trim().to_string())
         .unwrap_or_default()
     };
-    s.steps.push(format!("launch (monkey): {launch_out}"));
+    s.steps.push(format!(
+        "launch ({}): {launch_out}",
+        if cfg.launch_unity_extra.is_some() && !cfg.skip_install {
+            "am start -e unity"
+        } else {
+            "monkey"
+        }
+    ));
 
     // Early dumps: under Houdini the game may render briefly then crash, so
     // capture inside the first seconds, not just at 20 s. Poll for FGO in
@@ -3484,6 +3559,10 @@ mod tests {
             skip_install: true,
             // no_reinstall likewise (fgo-test install skip) only.
             no_reinstall: true,
+            // setprops / launch_unity_extra likewise (fgo-test
+            // pre-launch hooks) only.
+            setprops: vec!["debug.example=1".to_string()],
+            launch_unity_extra: Some("unity-extra-sentinel".to_string()),
             ..QemuConfig::default()
         };
         let joined = cfg.build_args().join(" ");
@@ -3506,6 +3585,16 @@ mod tests {
         assert!(
             !joined.contains("no-reinstall") && !joined.contains("no_reinstall"),
             "no_reinstall must not emit a QEMU arg: {joined}"
+        );
+        assert!(
+            !joined.contains("debug.example") && !joined.contains("setprop"),
+            "setprops must not emit a QEMU arg: {joined}"
+        );
+        assert!(
+            !joined.contains("unity-extra-sentinel")
+                && !joined.contains("launch_unity_extra")
+                && !joined.contains("launch-unity-extra"),
+            "launch_unity_extra must not emit a QEMU arg: {joined}"
         );
     }
 

@@ -51,7 +51,8 @@ USAGE:
                              [--adb-port N] [--qmp-port N] [--net-device D] [--accel A]
                              [--memory MB] [--smp N] [--cpu C] [--machine M] [--window] [--vga-device D] [--no-grab]
                              [--loadvm TAG] [--snapshot-after-boot TAG] [--snapshot-before-shutdown TAG]
-                             [--skip-install] [--no-reinstall]
+                             [--skip-install] [--no-reinstall] [--setprop KEY=VALUE]...
+                             [--launch-unity-extra ARGS]
                              Phase 4 discrimination test: install the APK
                              splits in DIR (extracted from the user's .xapk)
                              with adb install-multiple, launch FGO, capture
@@ -84,6 +85,11 @@ USAGE:
                              path + package version are still verified; the
                              Houdini push, bridge wait, and monkey launch
                              still run; default off — see QemuConfig::no_reinstall).
+                             `--setprop KEY=VALUE` (repeatable) applies props via adb shell
+                             after boot/bridge-ready, just before launch (late-bound props
+                             only; supervisor-side, no QEMU arg). `--launch-unity-extra ARGS`
+                             replaces the monkey launch with `am start ... -e unity \"ARGS\"`
+                             (ignored with `--skip-install`, which never relaunches).
   zero-sail help               This text
 
 With no subcommand, `probe` runs.
@@ -101,7 +107,10 @@ With no subcommand, `probe` runs.
 /// `--skip-install` (`fgo-test` resume mode; see
 /// `QemuConfig::skip_install`), and `--no-reinstall` (`fgo-test` install
 /// skip on an operator-asserted persistent disk; see
-/// `QemuConfig::no_reinstall`).
+/// `QemuConfig::no_reinstall`), `--setprop KEY=VALUE` (repeatable;
+/// `fgo-test` pre-launch props; see `QemuConfig::setprops`), and
+/// `--launch-unity-extra ARGS` (`fgo-test` launch replacement; see
+/// `QemuConfig::launch_unity_extra`).
 /// Scanning starts at `args[1]` (`args[0]` is the subcommand); value flags
 /// consume the following arg, and a missing or unparseable numeric value
 /// leaves the current setting unchanged. Unknown flags are ignored
@@ -201,6 +210,30 @@ fn parse_config_args(args: &[String], mut cfg: QemuConfig) -> QemuConfig {
                 // fgo-test install skip (see QemuConfig::no_reinstall):
                 // supervisor-side only, takes no value, emits no QEMU arg.
                 cfg.no_reinstall = true;
+            }
+            "--setprop" => {
+                // fgo-test pre-launch props (see QemuConfig::setprops):
+                // repeatable, supervisor-side only, emits no QEMU arg.
+                // A malformed value (no `=` / empty key) is ignored
+                // with a note, like a missing/unparseable numeric
+                // above leaves its setting unchanged.
+                if let Some(v) = next {
+                    if v.split_once('=').map_or(false, |(k, _)| !k.is_empty()) {
+                        cfg.setprops.push(v.clone());
+                    } else {
+                        eprintln!("note: ignoring malformed --setprop {v:?} (expected KEY=VALUE)");
+                    }
+                }
+                i += 1;
+            }
+            "--launch-unity-extra" => {
+                // fgo-test launch replacement (see
+                // QemuConfig::launch_unity_extra): supervisor-side
+                // only, emits no QEMU arg.
+                if let Some(v) = next {
+                    cfg.launch_unity_extra = Some(v.clone());
+                }
+                i += 1;
             }
             _ => {}
         }
@@ -756,6 +789,47 @@ mod tests {
         }
         let cfg = parse_config_args(&argv(&["fgo-test"]), QemuConfig::default());
         assert!(!cfg.no_reinstall);
+    }
+
+    #[test]
+    fn setprop_and_launch_unity_extra_parse() {
+        let cfg = parse_config_args(
+            &argv(&[
+                "fgo-test",
+                "--setprop",
+                "debug.example=1",
+                "--launch-unity-extra",
+                "-foo bar",
+                "--setprop",
+                "debug.other=two",
+            ]),
+            QemuConfig::default(),
+        );
+        assert_eq!(
+            cfg.setprops,
+            vec!["debug.example=1".to_string(), "debug.other=two".to_string()]
+        );
+        assert_eq!(cfg.launch_unity_extra.as_deref(), Some("-foo bar"));
+        // Malformed (no `=` / empty key) and missing values are ignored,
+        // leaving the settings unchanged (no exit).
+        let cfg = parse_config_args(
+            &argv(&[
+                "fgo-test",
+                "--setprop",
+                "no-equals",
+                "--setprop",
+                "=value",
+                "--setprop",
+            ]),
+            QemuConfig::default(),
+        );
+        assert!(cfg.setprops.is_empty());
+        assert_eq!(cfg.launch_unity_extra, None);
+        let cfg = parse_config_args(
+            &argv(&["fgo-test", "--launch-unity-extra"]),
+            QemuConfig::default(),
+        );
+        assert_eq!(cfg.launch_unity_extra, None);
     }
 
     #[test]
