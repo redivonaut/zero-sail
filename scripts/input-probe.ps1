@@ -9,8 +9,9 @@
     screenshots before/after each action with a pixel-diff percentage report.
 
     Coordinates are fractions (0..1) of the window CLIENT area by default,
-    or client pixels when prefixed with 'px:'. Mouse positions are converted
-    to SendInput ABSOLUTE (0..65535) coordinates over the virtual screen.
+    or client pixels when prefixed with 'px:'. Mouse positions are moved with
+    SetCursorPos (raw screen coordinates; SendInput ABSOLUTE normalization maps
+    to the primary monitor on multi-monitor hosts and was removed 2026-12-12).
 
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File scripts\input-probe.ps1 -ListWindows
@@ -302,15 +303,17 @@ function To-ScreenPoint {
 
 function Send-MouseRaw {
     param([int]$ScreenX, [int]$ScreenY, [uint32]$ExtraFlags = 0)
-    $m = [InputProbeWin32.Helpers]::VirtualScreenMetrics()
-    $vx = $m[0]; $vy = $m[1]; $vwidth = $m[2]; $vheight = $m[3]
-    if ($vwidth -le 0 -or $vheight -le 0) { throw 'virtual screen metrics are invalid' }
-    $absX = [int][math]::Round((($ScreenX - $vx) / $vwidth) * 65535)
-    $absY = [int][math]::Round((($ScreenY - $vy) / $vheight) * 65535)
-    if ($absX -lt 0) { $absX = 0 }; if ($absX -gt 65535) { $absX = 65535 }
-    if ($absY -lt 0) { $absY = 0 }; if ($absY -gt 65535) { $absY = 65535 }
-    $flags = [uint32]([InputProbeWin32.Helpers]::MOUSEEVENTF_ABSOLUTE -bor $ExtraFlags)
-    if (-not [InputProbeWin32.Helpers]::SendMouse($flags, $absX, $absY)) {
+    # Move with SetCursorPos (raw screen coordinates, exact on every monitor),
+    # then inject the button/move event at the current position. Do NOT use
+    # SendInput ABSOLUTE normalization: on this multi-monitor host the 0-65535
+    # range maps to the PRIMARY monitor, not the virtual screen (live-verified
+    # 2026-12-12: a normalized target of (896,492) landed at (1264,478), the
+    # primary-monitor mapping of the same normalized values), so virtual-screen
+    # normalization put every click at the wrong screen position.
+    if (-not [InputProbeWin32.Native]::SetCursorPos($ScreenX, $ScreenY)) {
+        throw "SetCursorPos failed (err=$([Runtime.InteropServices.Marshal]::GetLastWin32Error()))"
+    }
+    if (-not [InputProbeWin32.Helpers]::SendMouse($ExtraFlags, 0, 0)) {
         throw "SendInput(mouse) failed (err=$([Runtime.InteropServices.Marshal]::GetLastWin32Error()))"
     }
 }
@@ -500,7 +503,7 @@ try {
     $matchCount = 0
     while ($true) {
         $matches2 = @([InputProbeWin32.Helpers]::EnumWindowsInfo() | Where-Object {
-            $_.Title.IndexOf($TitlePattern, [StringComparison]::OrdinalIgnoreCase) -ge 0
+            $_.Title.StartsWith($TitlePattern, [StringComparison]::OrdinalIgnoreCase)
         })
         $matchCount = $matches2.Count
         if ($matchCount -gt 0) { $window = $matches2[0]; break }

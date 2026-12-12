@@ -275,6 +275,13 @@ fn parse_config_args(args: &[String], mut cfg: QemuConfig) -> QemuConfig {
                 );
                 cfg.sdl_grab = false;
             }
+            "--usb-tablet" => {
+                // Experimental touch path: attach qemu-xhci +
+                // usb-tablet (windowed only) so guest clicks arrive
+                // as TouchEvents - FGO's battle UI ignores
+                // mouse-source input. See QemuConfig::usb_tablet.
+                cfg.usb_tablet = true;
+            }
             "--loadvm" => {
                 if let Some(v) = next {
                     cfg.loadvm = Some(v.clone());

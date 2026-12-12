@@ -77,6 +77,19 @@ pub struct QemuConfig {
     /// pointer, Ctrl+Alt+G releases it, and Android classifies the
     /// mouse as a mouse (click = tap).
     pub sdl_grab: bool,
+    /// Experimental touch-input path (windowed only): adds
+    /// `-device qemu-xhci -device usb-tablet`. The tablet is an
+    /// absolute-pointer device Bliss maps to
+    /// `touch.deviceType = touchScreen` (shipped
+    /// `QEMU_QEMU_USB_Tablet.idc`), so guest clicks arrive as real
+    /// TouchEvents - which FGO's battle UI requires (it ignores
+    /// mouse-source input; live-proven 2026-12-12: a delivered
+    /// BTN_MOUSE click on a dialog button did nothing while an adb
+    /// touch tap at the same coordinates worked). Default off: the
+    /// seamless-cursor-era usb-tablet diagnostics dropped button
+    /// events in that shape; this flag exists to test the classic
+    /// `-display sdl` + tablet combination.
+    pub usb_tablet: bool,
     /// VGA/display device model (e.g. "virtio-vga-gl" for VirGL).
     /// None (default) emits no `-vga` arg at all, leaving QEMU's
     /// default std VGA in place (byte-identical to the historical
@@ -239,6 +252,7 @@ impl Default for QemuConfig {
             qmp_port: 4444,
             headless: true,
             sdl_grab: true,
+            usb_tablet: false,
             vga_device: None,
             vnc_port: None,
             kernel: None,
@@ -464,6 +478,14 @@ impl QemuConfig {
                     args.push(format!("{other},audiodev=snd0"));
                 }
             }
+        }
+        if self.usb_tablet && !self.headless {
+            // Experimental touch path (see `usb_tablet`): the xhci
+            // controller provides the USB bus the tablet attaches to.
+            args.push("-device".to_string());
+            args.push("qemu-xhci".to_string());
+            args.push("-device".to_string());
+            args.push("usb-tablet".to_string());
         }
         args
     }
@@ -4273,6 +4295,27 @@ mod tests {
         assert!(joined.contains("-m 8192"), "args: {joined}");
         assert!(joined.contains("-display sdl"), "args: {joined}");
         assert!(joined.contains(":5555"), "args: {joined}");
+    }
+
+    #[test]
+    fn args_usb_tablet_flag_adds_xhci_and_tablet_windowed_only() {
+        let cfg = QemuConfig {
+            headless: false,
+            usb_tablet: true,
+            ..QemuConfig::default()
+        };
+        let joined = cfg.build_args().join(" ");
+        assert!(joined.contains("-device qemu-xhci"), "args: {joined}");
+        assert!(joined.contains("-device usb-tablet"), "args: {joined}");
+
+        let headless = QemuConfig {
+            headless: true,
+            usb_tablet: true,
+            ..QemuConfig::default()
+        };
+        let joined_h = headless.build_args().join(" ");
+        assert!(!joined_h.contains("usb-tablet"), "args: {joined_h}");
+        assert!(!joined_h.contains("qemu-xhci"), "args: {joined_h}");
     }
 
     #[test]
