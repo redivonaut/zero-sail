@@ -20,7 +20,10 @@
 //! `qemu-img check` + sha256, and records both; `list` tabulates the
 //! checkpoints with a sha256 re-verification; `restore` copies a
 //! checkpoint back over the profile data disk (keeping a `.bak` of
-//! the current disk first) and re-checks. These are disk-file
+//! the current disk first) and re-checks; `delete` removes a
+//! checkpoint's qcow2 and both records (checkpoint names are unique
+//! and `save` refuses to overwrite, so `delete` is how a stale one is
+//! cleared). These are disk-file
 //! checkpoints, not internal qcow2 snapshots: `savevm` is
 //! migration-blocked on the WHPX path (docs/troubleshooting.md), and
 //! a restore is a cold boot — RAM state is never carried.
@@ -623,16 +626,63 @@ fn next_fgo_command(guest: &str, apk_dir: &Path, memory_mb: u32, no_reinstall: b
     s
 }
 
+/// Usage text for `zero-sail setup --help`.
+const SETUP_USAGE: &str = "\
+zero-sail setup — first-run wizard (Phase 5)
+
+USAGE:
+  zero-sail setup [--guest NAME] [--apk-dir DIR] [--memory MB] [--yes]
+
+Checks the prerequisites (QEMU, adb, the Windows HypervisorPlatform
+feature), the chosen guest profile's kernel/initrd/ISO (offering to run
+its prepare-*.py prep script), and the user-supplied FGO splits dir,
+then prints the exact fgo-test command line to run next.
+
+Guests:      android-x86 (default) | bliss | bliss16
+apk-dir:     images/fgo/arm64_v8a (default)
+memory:      8192 MB (default)
+
+Non-interactive for CI: --guest/--apk-dir/--yes (or a non-terminal
+stdin) suppress all prompts; --yes also accepts running the prep
+script when guest files are missing.
+";
+
 /// The `setup` subcommand: returns the process exit code.
 pub fn run_setup(args: &[String]) -> ExitCode {
+    if has_flag(args, "--help") || has_flag(args, "-h") {
+        print!("{SETUP_USAGE}");
+        return ExitCode::SUCCESS;
+    }
     println!("zero-sail setup — first-run wizard");
 
+    // Fail fast on bad flag usage before any slow prerequisite probing.
+    for flag in ["--guest", "--apk-dir", "--memory"] {
+        if has_flag(args, flag) && flag_value(args, flag).is_none() {
+            eprintln!("setup: {flag} requires a value");
+            return ExitCode::FAILURE;
+        }
+    }
     let guest_flag = flag_value(args, "--guest");
+    if let Some(g) = guest_flag {
+        if !valid_profile(g) {
+            eprintln!(
+                "setup: unknown --guest {g:?} (valid: android-x86, bliss, bliss16)"
+            );
+            return ExitCode::FAILURE;
+        }
+    }
     let apk_flag = flag_value(args, "--apk-dir");
     let yes = has_flag(args, "--yes");
-    let memory_mb: u32 = flag_value(args, "--memory")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(8192);
+    let memory_mb = match flag_value(args, "--memory") {
+        Some(v) => match v.parse::<u32>() {
+            Ok(0) | Err(_) => {
+                eprintln!("setup: --memory must be a positive integer (MB), got {v:?}");
+                return ExitCode::FAILURE;
+            }
+            Ok(m) => m,
+        },
+        None => 8192,
+    };
     // Non-interactive when stdin is not a terminal OR any decision flag
     // was passed (CI contract: flags alone decide everything).
     let interactive = std::io::stdin().is_terminal() && !yes && guest_flag.is_none() && apk_flag.is_none();
@@ -654,14 +704,8 @@ pub fn run_setup(args: &[String]) -> ExitCode {
     let (hst, hmsg) = check_hypervisor();
     report("HypervisorPlatform", hst, &hmsg);
 
-    // [2/4] guest profile
+    // [2/4] guest profile (the --guest flag was validated up front)
     let guest_name = if let Some(g) = guest_flag {
-        if !valid_profile(g) {
-            eprintln!(
-                "setup: unknown --guest {g:?} (valid: android-x86, bliss, bliss16)"
-            );
-            return ExitCode::FAILURE;
-        }
         g.to_string()
     } else if interactive {
         let ans = prompt_line(
@@ -1167,6 +1211,39 @@ fn restore_checkpoint(cp: &Path, disk: &Path) -> Result<RestoreInfo, String> {
     })
 }
 
+/// Remove `<dir>/<name>.qcow2` and its `.sha256`/`.txt` records.
+/// Checkpoint names are unique and `save` refuses to overwrite, so
+/// `delete` is how a stale checkpoint is cleared. Err when none of
+/// the three files exist; returns the removed paths.
+fn delete_checkpoint(name: &str, dir: &Path) -> Result<Vec<PathBuf>, String> {
+    if !valid_checkpoint_name(name) {
+        return Err(format!(
+            "invalid checkpoint name {name:?} (allowed: letters, digits, '.', '_', '-';\n\
+             no leading/trailing dot; max 100 chars)"
+        ));
+    }
+    let qcow2 = checkpoint_qcow2_path(dir, name);
+    let sha = sha_record_path(&qcow2);
+    let txt = txt_record_path(&qcow2);
+    let present: Vec<PathBuf> = [qcow2, sha, txt]
+        .iter()
+        .filter(|p| p.exists())
+        .cloned()
+        .collect();
+    if present.is_empty() {
+        return Err(format!(
+            "no checkpoint {name:?} in {} — nothing to delete",
+            dir.display()
+        ));
+    }
+    let mut removed = Vec::new();
+    for p in present {
+        std::fs::remove_file(&p).map_err(|e| format!("cannot remove {}: {e}", p.display()))?;
+        removed.push(p);
+    }
+    Ok(removed)
+}
+
 fn require_profile(args: &[String], action: &str) -> Result<String, String> {
     match flag_value(args, "--profile") {
         None => Err(format!(
@@ -1325,6 +1402,15 @@ fn cmd_checkpoint_restore(args: &[String]) -> ExitCode {
         profile.clone(),
     ]);
     let cp = checkpoint_qcow2_path(&checkpoint_dir(), &name);
+    // Warn before the confirm that a previous restore's .bak is about
+    // to be overwritten (restore_checkpoint copies over it silently).
+    let bak_path = PathBuf::from(format!("{}.bak", prof.disk.display()));
+    if prof.disk.exists() && bak_path.exists() {
+        println!(
+            "note: {} already exists and will be overwritten by this restore",
+            bak_path.display()
+        );
+    }
     if !has_flag(args, "--yes") {
         if !std::io::stdin().is_terminal() {
             eprintln!(
@@ -1372,18 +1458,105 @@ fn cmd_checkpoint_restore(args: &[String]) -> ExitCode {
     }
 }
 
-/// The `checkpoint` subcommand: save | list | restore.
+/// Usage text for `zero-sail checkpoint --help`.
+const CHECKPOINT_USAGE: &str = "\
+zero-sail checkpoint — disk-file checkpoints under images/checkpoints/
+(savevm is WHPX-blocked, so checkpoints are disk files, not internal
+snapshots; a restore is a cold boot — RAM state is never carried)
+
+USAGE:
+  zero-sail checkpoint save --profile P --name N
+                             Copy the profile's data disk (QEMU off for
+                             it) to <name>.qcow2, verify with
+                             qemu-img check + sha256, and record both
+                             beside it. Refuses to overwrite.
+  zero-sail checkpoint list [--no-verify]
+                             Table of checkpoints (name, profile, size,
+                             created, sha256 ok?); --no-verify skips
+                             the sha256 re-hash.
+  zero-sail checkpoint restore --profile P --name N [--yes]
+                             Copy a checkpoint back over the profile's
+                             data disk (keeps a .bak of the current
+                             disk first; re-verifies sha256 +
+                             qemu-img check). Confirmation unless --yes.
+  zero-sail checkpoint delete --name N [--yes]
+                             Remove a checkpoint (qcow2 + sha256 + txt
+                             records). Confirmation unless --yes.
+
+Profiles:    android-x86 | bliss | bliss16
+";
+
+fn cmd_checkpoint_delete(args: &[String]) -> ExitCode {
+    let name = match require_name(args, "delete") {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("checkpoint {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let dir = checkpoint_dir();
+    if !has_flag(args, "--yes") {
+        if !std::io::stdin().is_terminal() {
+            eprintln!(
+                "checkpoint delete: refusing to delete {name:?} in non-interactive\n\
+                 mode without confirmation — rerun with --yes if you really mean it"
+            );
+            return ExitCode::FAILURE;
+        }
+        if !confirm(
+            &format!("delete checkpoint {name:?} from {}? [y/N]: ", dir.display()),
+            false,
+        ) {
+            println!("delete aborted (no changes)");
+            return ExitCode::SUCCESS;
+        }
+    }
+    match delete_checkpoint(&name, &dir) {
+        Ok(removed) => {
+            println!(
+                "checkpoint {name:?} deleted ({} file(s) removed):",
+                removed.len()
+            );
+            for p in &removed {
+                println!("  {}", p.display());
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("checkpoint delete FAILED: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The `checkpoint` subcommand: save | list | restore | delete
+/// (`--help`/`-h`/`help` print the usage and succeed).
 pub fn run_checkpoint(args: &[String]) -> ExitCode {
+    if has_flag(args, "--help") || has_flag(args, "-h") {
+        print!("{CHECKPOINT_USAGE}");
+        return ExitCode::SUCCESS;
+    }
     match args.get(1).map(|s| s.as_str()) {
         Some("save") => cmd_checkpoint_save(args),
         Some("list") => cmd_checkpoint_list(args),
         Some("restore") => cmd_checkpoint_restore(args),
+        Some("delete") => cmd_checkpoint_delete(args),
+        Some("help") => {
+            print!("{CHECKPOINT_USAGE}");
+            ExitCode::SUCCESS
+        }
         Some(other) => {
-            eprintln!("checkpoint: unknown action {other:?} (expected save | list | restore)");
+            eprintln!(
+                "checkpoint: unknown action {other:?} (expected save | list | restore | \
+                 delete; `checkpoint --help` for usage)"
+            );
             ExitCode::FAILURE
         }
         None => {
-            eprintln!("checkpoint: action required (save | list | restore)");
+            eprintln!(
+                "checkpoint: action required (save | list | restore | delete); \
+                 `zero-sail help` for the full usage"
+            );
             ExitCode::FAILURE
         }
     }
@@ -1660,5 +1833,79 @@ mod tests {
         assert_eq!(record_field(txt, "created").as_deref(), Some("2026-12-11 22:32:09"));
         assert_eq!(record_field(txt, "missing"), None);
         assert_eq!(record_field(txt, "notes"), None); // empty value filtered
+    }
+
+    // -- CLI validation / help dispatch ----------------------------------
+
+    #[test]
+    fn require_profile_and_name_cli_errors() {
+        let argv = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        // profile: missing / invalid / valid
+        let e = require_profile(&argv(&["checkpoint", "save"]), "save").unwrap_err();
+        assert!(e.contains("--profile"), "{e}");
+        let e =
+            require_profile(&argv(&["checkpoint", "save", "--profile", "bogus"]), "save").unwrap_err();
+        assert!(e.contains("unknown profile"), "{e}");
+        assert_eq!(
+            require_profile(&argv(&["checkpoint", "save", "--profile", "bliss"]), "save").unwrap(),
+            "bliss"
+        );
+        // name: missing / invalid / valid
+        let e = require_name(&argv(&["checkpoint", "save"]), "save").unwrap_err();
+        assert!(e.contains("--name"), "{e}");
+        let e =
+            require_name(&argv(&["checkpoint", "save", "--name", "bad/name"]), "save").unwrap_err();
+        assert!(e.contains("invalid checkpoint name"), "{e}");
+        assert_eq!(
+            require_name(&argv(&["checkpoint", "save", "--name", "r4"]), "save").unwrap(),
+            "r4"
+        );
+    }
+
+    #[test]
+    fn checkpoint_delete_removes_qcow2_and_records() {
+        let root = scratch_dir("delete");
+        let dir = root.join("checkpoints");
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = "unittest-del";
+        let qcow2 = checkpoint_qcow2_path(&dir, name);
+        std::fs::write(&qcow2, b"not a real qcow2").unwrap();
+        std::fs::write(sha_record_path(&qcow2), b"DEADBEEF\n").unwrap();
+        std::fs::write(txt_record_path(&qcow2), b"checkpoint-tool: x\n").unwrap();
+        let removed = delete_checkpoint(name, &dir).unwrap();
+        assert_eq!(removed.len(), 3);
+        assert!(!qcow2.exists());
+        assert!(!sha_record_path(&qcow2).exists());
+        assert!(!txt_record_path(&qcow2).exists());
+        // A second delete finds nothing.
+        let err = delete_checkpoint(name, &dir).unwrap_err();
+        assert!(err.contains("no checkpoint"), "{err}");
+        // Invalid name refused.
+        assert!(delete_checkpoint("bad/name", &dir).is_err());
+        remove_scratch(&root);
+    }
+
+    #[test]
+    fn help_flags_and_flag_validation() {
+        let argv = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        // help exits successfully, touching no state
+        assert_eq!(run_checkpoint(&argv(&["checkpoint", "--help"])), ExitCode::SUCCESS);
+        assert_eq!(run_checkpoint(&argv(&["checkpoint", "-h"])), ExitCode::SUCCESS);
+        assert_eq!(run_checkpoint(&argv(&["checkpoint", "help"])), ExitCode::SUCCESS);
+        assert_eq!(run_checkpoint(&argv(&["checkpoint", "delete", "--help"])), ExitCode::SUCCESS);
+        assert_eq!(run_setup(&argv(&["setup", "--help"])), ExitCode::SUCCESS);
+        assert_eq!(run_setup(&argv(&["setup", "-h"])), ExitCode::SUCCESS);
+        // bad/missing flag values fail fast (before any probing or I/O)
+        assert_eq!(run_checkpoint(&argv(&["checkpoint", "bogus"])), ExitCode::FAILURE);
+        assert_eq!(run_checkpoint(&argv(&["checkpoint"])), ExitCode::FAILURE);
+        assert_eq!(run_checkpoint(&argv(&["checkpoint", "delete"])), ExitCode::FAILURE); // --name required
+        assert_eq!(
+            run_checkpoint(&argv(&["checkpoint", "delete", "--name", "bad/name"])),
+            ExitCode::FAILURE
+        );
+        assert_eq!(run_setup(&argv(&["setup", "--guest", "bogus"])), ExitCode::FAILURE);
+        assert_eq!(run_setup(&argv(&["setup", "--guest"])), ExitCode::FAILURE); // value missing
+        assert_eq!(run_setup(&argv(&["setup", "--memory", "abc"])), ExitCode::FAILURE);
+        assert_eq!(run_setup(&argv(&["setup", "--memory", "0"])), ExitCode::FAILURE);
     }
 }

@@ -155,6 +155,14 @@ USAGE:
                              re-verifies sha256 + qemu-img check). Cold
                              boot: RAM state is not carried. Interactive
                              confirmation unless --yes.
+  zero-sail checkpoint delete --name N [--yes]
+                             Remove a checkpoint (qcow2 + sha256 + txt
+                             records) from images/checkpoints/. Names are
+                             unique and save refuses to overwrite, so
+                             delete is how a stale checkpoint is cleared.
+                             Interactive confirmation unless --yes.
+  zero-sail checkpoint --help  Usage for the checkpoint actions.
+  zero-sail setup --help       Usage for the first-run wizard.
   zero-sail help               This text
 
 With no subcommand, `probe` runs.
@@ -1215,11 +1223,15 @@ mod tests {
     #[test]
     fn usage_lists_setup_and_checkpoint() {
         // Phase 5 first-run UX: the usage text must carry both new
-        // subcommands (setup wizard + checkpoint save/list/restore).
+        // subcommands (setup wizard + checkpoint save/list/restore/delete)
+        // and their --help entries.
         assert!(USAGE.contains("zero-sail setup"));
         assert!(USAGE.contains("zero-sail checkpoint save"));
         assert!(USAGE.contains("zero-sail checkpoint list"));
         assert!(USAGE.contains("zero-sail checkpoint restore"));
+        assert!(USAGE.contains("zero-sail checkpoint delete"));
+        assert!(USAGE.contains("zero-sail checkpoint --help"));
+        assert!(USAGE.contains("zero-sail setup --help"));
     }
 
     #[test]
