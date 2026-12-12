@@ -63,6 +63,11 @@ USAGE:
                              `--window` shows an interactive SDL window; `--no-grab` stops SDL
                               capturing your pointer (no Ctrl+Alt+G needed)
                              (default is headless + QMP screendumps).
+                             `--vga-device <D>` with a GL device (e.g.
+                             virtio-vga-gl) is automatic: windowed uses
+                             `-display sdl,gl=on`; headless (no `--window`)
+                             uses `-display egl-headless,gl=on` instead of
+                             `-display none`, which would fail to realize.
                              `--snapshot-after-boot TAG` captures an internal
                              VM snapshot once booted+settled; `--loadvm TAG`
                              restores it (RAM+disk) instead of cold-booting.

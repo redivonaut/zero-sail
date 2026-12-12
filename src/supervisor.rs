@@ -55,7 +55,9 @@ pub struct QemuConfig {
     /// Localhost TCP port for the QMP server
     /// (`-qmp tcp:127.0.0.1:<port>,server=on,wait=off`).
     pub qmp_port: u16,
-    /// True: `-display none`. False: `-display sdl` (interactive window).
+    /// True: `-display none` (except a GL `vga_device`, which needs
+    /// `-display egl-headless,gl=on` — see `vga_device`).
+    /// False: `-display sdl` (interactive window).
     pub headless: bool,
     /// SDL pointer capture (windowed display only): true keeps the
     /// plain `-display sdl` shape (QEMU captures the pointer for
@@ -72,13 +74,25 @@ pub struct QemuConfig {
     /// default std VGA in place (byte-identical to the historical
     /// command line). Some(dev) emits `-vga none` plus
     /// `-device <dev>` to suppress that default and attach the
-    /// requested device instead. When windowed and `dev` contains
-    /// "gl", the display becomes `-display sdl,gl=on` (combined
-    /// with `show-cursor=on` under `--no-grab`); headless stays
-    /// `-display none`.
-    /// NOTE: QMP screendump of a GL/VirGL surface is unverified
-    /// (may be black) — a VirGL experiment may need `--window`
-    /// plus screencap bursts instead of headless screendumps.
+    /// requested device instead. When `dev` contains "gl", the
+    /// display becomes GL-capable automatically (no extra flag):
+    /// windowed `-display sdl,gl=on` (combined with
+    /// `show-cursor=on` under `--no-grab`), or headless
+    /// `-display egl-headless,gl=on`. The headless GL shape is
+    /// required, not cosmetic: under `-display none` a
+    /// virtio-gpu-gl/vga-gl device fails QEMU realize ("The
+    /// display backend does not have OpenGL support enabled"),
+    /// while egl-headless renders guest GL to the host GPU and
+    /// blits each scanout back into the console pixman surface
+    /// (`egl_fb_read` in QEMU's `egl_scanout_flush`). No
+    /// `rendernode=` is ever emitted (ignored on Windows, where
+    /// EGL goes through ANGLE/D3D11). Headless with a non-GL
+    /// device (or none) stays `-display none`.
+    /// NOTE: QMP screendump is expected to be REAL under
+    /// egl-headless (it reads that pixman surface) but may be
+    /// black under windowed `sdl,gl=on` (SDL-GL never writes the
+    /// pixman surface) — both unverified live as of this writing;
+    /// keep the in-guest `adb exec-out screencap -p` fallback.
     pub vga_device: Option<String>,
     /// Direct kernel boot (Phase 2a): -kernel/-initrd/-append. None = no guest.
     pub kernel: Option<PathBuf>,
@@ -208,16 +222,30 @@ impl Default for QemuConfig {
 }
 
 impl QemuConfig {
-    /// Command-line arguments (excluding the binary itself).
-    pub fn build_args(&self) -> Vec<String> {
-        // Windowed SDL only gains `gl=on` for a GL-capable VGA device
-        // (e.g. virtio-vga-gl/VirGL); headless stays `none` regardless,
-        // and the default (no vga_device) shapes are unchanged.
+    /// `-display` argument value for this config (single source of
+    /// truth for `build_args` and the launching step logs): a
+    /// GL-capable VGA device (e.g. virtio-vga-gl/VirGL) makes the
+    /// display GL-capable automatically — windowed
+    /// `sdl,gl=on`, headless `egl-headless,gl=on` — while the
+    /// default (no vga_device) and non-GL headless shapes stay
+    /// `none`/`sdl`. `--no-grab` only affects the windowed SDL
+    /// shape: egl-headless has no grab/cursor concepts (and the
+    /// usb-tablet is gated on `!headless` in `build_args`).
+    fn display_arg(&self) -> String {
         let gl_display = self
             .vga_device
             .as_deref()
             .map_or(false, |dev| dev.contains("gl"));
-        let display = if self.headless {
+        if self.headless && gl_display {
+            // QEMU 11.1 egl-headless defaults GL on
+            // (early_egl_headless_init uses DISPLAY_GL_MODE_ON
+            // unless gl= is given) and sets display_opengl,
+            // satisfying virtio-gpu-gl realize without a window;
+            // gl=on is spelled out for parity with sdl,gl=on.
+            // Never add rendernode= on Windows: egl_init ignores
+            // it there (EGL_DEFAULT_DISPLAY via ANGLE D3D11).
+            "egl-headless,gl=on".to_string()
+        } else if self.headless {
             "none".to_string()
         } else if gl_display && self.sdl_grab {
             "sdl,gl=on".to_string()
@@ -227,7 +255,11 @@ impl QemuConfig {
             "sdl".to_string()
         } else {
             "sdl,show-cursor=on".to_string()
-        };
+        }
+    }
+
+    /// Command-line arguments (excluding the binary itself).
+    pub fn build_args(&self) -> Vec<String> {
         let mut args = vec![
             "-accel".to_string(),
             self.accel.clone(),
@@ -236,7 +268,7 @@ impl QemuConfig {
             "-smp".to_string(),
             self.smp.to_string(),
             "-display".to_string(),
-            display,
+            self.display_arg(),
             // QMP (QEMU Monitor Protocol) over localhost TCP — used
             // later for screendumps, status queries, and shutdown.
             // server=on,wait=off is the modern spelling of server,nowait.
@@ -653,7 +685,7 @@ pub fn run_smoke(cfg: &QemuConfig) -> Result<String, Box<dyn std::error::Error>>
         info.path.display(),
         cfg.accel,
         cfg.memory_mb,
-        if cfg.headless { "none" } else { "sdl" }
+        cfg.display_arg()
     )];
     let mut child = spawn_qemu(&info.path, cfg)?;
 
@@ -1504,6 +1536,13 @@ impl AndroidSession {
             cfg.cpu.as_deref().unwrap_or("default"),
             cfg.machine.as_deref().unwrap_or("default")
         )];
+        if cfg.headless {
+            if let Some(dev) = cfg.vga_device.as_deref().filter(|dev| dev.contains("gl")) {
+                steps.push(format!(
+                    "vga device '{dev}' is GL-capable + headless: automatic -display egl-headless,gl=on (no --window needed; -display none would fail virtio-gpu-gl realize)"
+                ));
+            }
+        }
 
         if let Some(disk) = cfg.disk.clone() {
             ensure_qcow2(&info.path, &disk, "16G")?;
@@ -3484,7 +3523,10 @@ mod tests {
     }
 
     #[test]
-    fn args_vga_device_headless_suppresses_default_vga() {
+    fn args_vga_gl_headless_uses_egl_headless() {
+        // --vga-device virtio-vga-gl WITHOUT --window: automatic
+        // -display egl-headless,gl=on (headless but GL-capable).
+        // `-display none` would fail virtio-gpu-gl realize.
         let cfg = QemuConfig {
             vga_device: Some("virtio-vga-gl".to_string()),
             ..QemuConfig::default()
@@ -3492,9 +3534,50 @@ mod tests {
         let joined = cfg.build_args().join(" ");
         assert!(joined.contains("-vga none"), "args: {joined}");
         assert!(joined.contains("-device virtio-vga-gl"), "args: {joined}");
-        // Headless stays headless even for a GL device.
-        assert!(joined.contains("-display none"), "args: {joined}");
+        assert!(
+            joined.contains("-display egl-headless,gl=on"),
+            "args: {joined}"
+        );
+        assert!(!joined.contains("-display none"), "args: {joined}");
         assert!(!joined.contains("sdl"), "args: {joined}");
+        // No Linux-only render node is ever emitted.
+        assert!(!joined.contains("rendernode"), "args: {joined}");
+        assert!(!joined.contains("/dev/dri"), "args: {joined}");
+    }
+
+    #[test]
+    fn args_vga_non_gl_headless_stays_display_none() {
+        let cfg = QemuConfig {
+            vga_device: Some("virtio-vga".to_string()),
+            ..QemuConfig::default()
+        };
+        let joined = cfg.build_args().join(" ");
+        assert!(joined.contains("-vga none"), "args: {joined}");
+        assert!(joined.contains("-device virtio-vga"), "args: {joined}");
+        assert!(joined.contains("-display none"), "args: {joined}");
+        assert!(!joined.contains("egl-headless"), "args: {joined}");
+    }
+
+    #[test]
+    fn args_vga_gl_headless_no_grab_stays_egl_headless() {
+        // --no-grab is an SDL-window concept: headless GL keeps
+        // the plain egl-headless shape (no show-cursor, and the
+        // usb-tablet stays gated on !headless).
+        let cfg = QemuConfig {
+            headless: true,
+            sdl_grab: false,
+            vga_device: Some("virtio-vga-gl".to_string()),
+            ..QemuConfig::default()
+        };
+        let joined = cfg.build_args().join(" ");
+        assert!(
+            joined.contains("-display egl-headless,gl=on"),
+            "args: {joined}"
+        );
+        assert!(!joined.contains("show-cursor"), "args: {joined}");
+        assert!(!joined.contains("sdl"), "args: {joined}");
+        assert!(!joined.contains("usb-tablet"), "args: {joined}");
+        assert!(!joined.contains("qemu-xhci"), "args: {joined}");
     }
 
     #[test]
