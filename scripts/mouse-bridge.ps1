@@ -156,6 +156,14 @@ function Find-QemuWindow {
 
 function Get-GuestSize {
     $out = & $Adb -s $AdbSerial shell wm size 2>$null | Out-String
+    # Prefer an active override (`wm size WxH`) over the physical panel: when
+    # one is set the guest renders - and `input tap` interprets coordinates -
+    # in the override's space, not the panel's. Mapping against Physical here
+    # desyncs every tap when the resolution changes at runtime (live-reported
+    # 2026-12-12 during a downscale test).
+    if ($out -match "Override size:\s*(\d+)x(\d+)") {
+        return @{ W = [int]$Matches[1]; H = [int]$Matches[2] }
+    }
     if ($out -match "Physical size:\s*(\d+)x(\d+)") {
         return @{ W = [int]$Matches[1]; H = [int]$Matches[2] }
     }
