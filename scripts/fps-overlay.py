@@ -277,6 +277,16 @@ def _window_rect(hwnd):
         return None
 
 
+def _is_iconic(hwnd) -> bool:
+    """True if hwnd is minimised (Windows only; False on error)."""
+    try:
+        import ctypes
+
+        return bool(ctypes.windll.user32.IsIconic(hwnd))
+    except Exception:
+        return False
+
+
 def find_qemu_window():
     """Handle of the visible QEMU SDL window, or None (Windows only)."""
     try:
@@ -665,7 +675,9 @@ def run_integrated(args, stats_queue, stop):
                 font=("Consolas", 9, "bold"), text="SAMPLING-LIMITED",
             )
         # Graph grows with panel height: fixed top, bottom anchored.
+        # Clamp so a panel clipped by a short window never inverts.
         gy0, gy1 = y0 + 130, y1 - 10
+        gy1 = max(gy1, gy0 + 10)
         gx0, gx1 = x0 + 14, x1 - 14
         canvas.create_text(
             gx0 + 6, gy0 + 11, anchor="w", fill="#9db8a0",
@@ -695,7 +707,8 @@ def run_integrated(args, stats_queue, stop):
     def track():
         hwnd = state["hwnd"]
         rect = _window_rect(hwnd) if hwnd else None
-        if rect is None or rect[2] - rect[0] < 300:
+        if (rect is None or rect[2] - rect[0] < 300
+                or rect[3] - rect[1] < 200 or _is_iconic(hwnd)):
             # find_qemu_window() enumerates every window and queries
             # each process image; at poll rate that is wasteful while
             # QEMU is absent/minimised, so retry at most once a second.
@@ -722,7 +735,8 @@ def run_integrated(args, stats_queue, stop):
                         "QEMU" if "FPS~" in found_title else found_title
                     )
                 rect = _window_rect(hwnd) if hwnd else None
-            if rect and rect[2] - rect[0] < 300:
+            if rect and (rect[2] - rect[0] < 300
+                         or rect[3] - rect[1] < 200 or _is_iconic(hwnd)):
                 rect = None
         if rect and rect != state["rect"]:
             first = state["rect"] is None
