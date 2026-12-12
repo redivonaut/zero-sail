@@ -9,6 +9,7 @@
 
 mod probe;
 mod supervisor;
+mod vnc_client;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -20,7 +21,7 @@ zero-sail — research prototype: run FGO under QEMU from Rust
 USAGE:
   zero-sail probe [--json]     Hardware/OS probe; recommends a QEMU accelerator
   zero-sail check-qemu         Locate qemu-system-x86_64 and print its version
-  zero-sail plan [--accel A] [--memory MB] [--smp N] [--window] [--vga-device D] [--qmp-port N]
+  zero-sail plan [--accel A] [--memory MB] [--smp N] [--window] [--vga-device D] [--qmp-port N] [--vnc-port N]
                              Print the QEMU command line that would be run (dry run)
   zero-sail smoke [--accel A] [--memory MB] [--smp N]
                              Spawn QEMU (no guest), QMP status check, clean quit
@@ -68,6 +69,10 @@ USAGE:
                              `-display sdl,gl=on`; headless (no `--window`)
                              uses `-display egl-headless,gl=on` instead of
                              `-display none`, which would fail to realize.
+                             Headless GL also starts a loopback VNC
+                             listener for screendumps (`--vnc-port N` to
+                             force a port, `0` to disable; automatic
+                             default is the QMP port + 1).
                              `--snapshot-after-boot TAG` captures an internal
                              VM snapshot once booted+settled; `--loadvm TAG`
                              restores it (RAM+disk) instead of cold-booting.
@@ -108,6 +113,9 @@ With no subcommand, `probe` runs.
 /// `--no-grab` (absolute usb-tablet pointer; SDL won't capture),
 /// `--qmp-port` (QMP TCP port on 127.0.0.1, 1..=65535; default 4444 —
 /// give each parallel guest its own port),
+/// `--vnc-port` (VNC screendump listener port on 127.0.0.1; only
+/// emitted for headless GL — see `QemuConfig::vnc_port`; 0 disables,
+/// unset is automatic `qmp_port + 1`),
 /// `--loadvm`, `--snapshot-after-boot`, `--snapshot-before-shutdown`,
 /// `--skip-install` (`fgo-test` resume mode; see
 /// `QemuConfig::skip_install`), and `--no-reinstall` (`fgo-test` install
@@ -162,6 +170,18 @@ fn parse_config_args(args: &[String], mut cfg: QemuConfig) -> QemuConfig {
                         .ok()
                         .filter(|p| *p != 0)
                         .unwrap_or(cfg.qmp_port);
+                }
+                i += 1;
+            }
+            "--vnc-port" => {
+                // Unlike --qmp-port, 0 is meaningful (disable the
+                // automatic VNC listener; see QemuConfig::vnc_port),
+                // so an explicit 0 parses to Some(0); a missing or
+                // unparseable value leaves the setting unchanged.
+                if let Some(v) = next {
+                    if let Ok(p) = v.parse::<u16>() {
+                        cfg.vnc_port = Some(p);
+                    }
                 }
                 i += 1;
             }
@@ -853,6 +873,30 @@ mod tests {
         ] {
             let cfg = parse_config_args(&a, QemuConfig::default());
             assert_eq!(cfg.qmp_port, 4444, "argv: {a:?}");
+        }
+    }
+
+    #[test]
+    fn vnc_port_parses_and_defaults() {
+        // Unset: automatic derivation (None in the config).
+        let cfg = parse_config_args(&argv(&["plan"]), QemuConfig::default());
+        assert_eq!(cfg.vnc_port, None);
+        // Explicit port, and explicit 0 = disable (Some(0) != None).
+        let cfg = parse_config_args(
+            &argv(&["plan", "--vnc-port", "5901"]),
+            QemuConfig::default(),
+        );
+        assert_eq!(cfg.vnc_port, Some(5901));
+        let cfg = parse_config_args(&argv(&["plan", "--vnc-port", "0"]), QemuConfig::default());
+        assert_eq!(cfg.vnc_port, Some(0));
+        // Missing/unparseable values leave the setting unchanged.
+        for a in [
+            argv(&["plan", "--vnc-port"]),
+            argv(&["plan", "--vnc-port", "70000"]),
+            argv(&["plan", "--vnc-port", "abc"]),
+        ] {
+            let cfg = parse_config_args(&a, QemuConfig::default());
+            assert_eq!(cfg.vnc_port, None, "argv: {a:?}");
         }
     }
 }

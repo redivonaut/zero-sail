@@ -88,12 +88,28 @@ pub struct QemuConfig {
     /// `rendernode=` is ever emitted (ignored on Windows, where
     /// EGL goes through ANGLE/D3D11). Headless with a non-GL
     /// device (or none) stays `-display none`.
-    /// NOTE: QMP screendump is expected to be REAL under
-    /// egl-headless (it reads that pixman surface) but may be
-    /// black under windowed `sdl,gl=on` (SDL-GL never writes the
-    /// pixman surface) — both unverified live as of this writing;
-    /// keep the in-guest `adb exec-out screencap -p` fallback.
+    /// NOTE: QMP screendump under headless GL is NOT usable once
+    /// the guest performs a VirGL `SET_SCANOUT` (scanout kind
+    /// `SCANOUT_TEXTURE` -> `"no surface"`; see `vnc_port`), and
+    /// may be black under windowed `sdl,gl=on` (SDL-GL never
+    /// writes the pixman surface) — keep the in-guest
+    /// `adb exec-out screencap -p` fallback for windowed runs.
     pub vga_device: Option<String>,
+    /// VNC screendump listener (`-vnc 127.0.0.1:<port>`, loopback,
+    /// no password): emitted automatically alongside
+    /// `-display egl-headless,gl=on` so `AndroidSession::screendump`
+    /// can capture frames over RFB when QMP screendump hits the
+    /// `SCANOUT_TEXTURE` gate above (egl-headless blits each guest
+    /// flush into the console pixman surface and notifies 2D
+    /// listeners such as VNC). `None` (default) = automatic port
+    /// (`qmp_port + 1`, skipping this config's own adb/serial/QMP
+    /// ports; see `QemuConfig::vnc_screendump_port`); `Some(0)`
+    /// disables the listener (and the VNC capture path);
+    /// `Some(p)` forces port `p`. Only ever emitted in the
+    /// headless-GL shape — windowed SDL-GL never fills the pixman
+    /// surface a VNC client would read. Supervisor-side capture
+    /// only: no guest input is ever sent over this connection.
+    pub vnc_port: Option<u16>,
     /// Direct kernel boot (Phase 2a): -kernel/-initrd/-append. None = no guest.
     pub kernel: Option<PathBuf>,
     pub initrd: Option<PathBuf>,
@@ -197,6 +213,7 @@ impl Default for QemuConfig {
             headless: true,
             sdl_grab: true,
             vga_device: None,
+            vnc_port: None,
             kernel: None,
             initrd: None,
             append: None,
@@ -231,12 +248,58 @@ impl QemuConfig {
     /// `none`/`sdl`. `--no-grab` only affects the windowed SDL
     /// shape: egl-headless has no grab/cursor concepts (and the
     /// usb-tablet is gated on `!headless` in `build_args`).
+    /// True iff this config takes the `-display egl-headless,gl=on`
+    /// shape: headless with a GL-capable `vga_device`. Single
+    /// predicate shared by `display_arg` and `vnc_screendump_port`
+    /// so the automatic VNC listener can never drift from the
+    /// automatic egl-headless selection.
+    fn headless_gl(&self) -> bool {
+        self.headless
+            && self
+                .vga_device
+                .as_deref()
+                .map_or(false, |dev| dev.contains("gl"))
+    }
+
+    /// Loopback VNC port for supervisor screendumps, if this config
+    /// should run a VNC listener (see the `vnc_port` field docs).
+    /// Automatic allocation is `qmp_port + 1` (default 4445, clear
+    /// of the default QMP 4444 / adb 5555 / serial 7777 shape and
+    /// scaling with the per-guest `--qmp-port` convention), bumped
+    /// past any of this config's own QMP/adb/serial ports on
+    /// collision. A deliberate non-5900 base: 5900 is the
+    /// conventional display-0 VNC port a user's own VNC server
+    /// would already hold. `None` when not headless-GL, when
+    /// disabled via `Some(0)`, or when `qmp_port` is 65535 (no
+    /// neighbour port to bump to within range).
+    fn vnc_screendump_port(&self) -> Option<u16> {
+        if !self.headless_gl() {
+            return None;
+        }
+        match self.vnc_port {
+            Some(0) => None,
+            Some(p) => Some(p),
+            None => {
+                let taken = [
+                    self.qmp_port,
+                    self.adb_hostfwd_port.unwrap_or(0),
+                    self.serial_socket_port.unwrap_or(0),
+                ];
+                let mut cand = self.qmp_port.checked_add(1)?;
+                while taken.contains(&cand) {
+                    cand = cand.checked_add(1)?;
+                }
+                Some(cand)
+            }
+        }
+    }
+
     fn display_arg(&self) -> String {
         let gl_display = self
             .vga_device
             .as_deref()
             .map_or(false, |dev| dev.contains("gl"));
-        if self.headless && gl_display {
+        if self.headless_gl() {
             // QEMU 11.1 egl-headless defaults GL on
             // (early_egl_headless_init uses DISPLAY_GL_MODE_ON
             // unless gl= is given) and sets display_opengl,
@@ -275,6 +338,14 @@ impl QemuConfig {
             "-qmp".to_string(),
             format!("tcp:127.0.0.1:{},server=on,wait=off", self.qmp_port),
         ];
+        if let Some(port) = self.vnc_screendump_port() {
+            // Passwordless loopback VNC alongside egl-headless: the
+            // supervisor's RFB screenshot client (src/vnc_client.rs)
+            // reads the shadow pixman surface egl-headless blits
+            // into, bypassing QMP screendump's SCANOUT_TEXTURE gate.
+            args.push("-vnc".to_string());
+            args.push(format!("127.0.0.1:{port}"));
+        }
         if self.no_reboot {
             args.push("-no-reboot".to_string());
         }
@@ -1541,6 +1612,11 @@ impl AndroidSession {
                 steps.push(format!(
                     "vga device '{dev}' is GL-capable + headless: automatic -display egl-headless,gl=on (no --window needed; -display none would fail virtio-gpu-gl realize)"
                 ));
+                if let Some(port) = cfg.vnc_screendump_port() {
+                    steps.push(format!(
+                        "automatic -vnc 127.0.0.1:{port} alongside egl-headless for screendumps (QMP screendump returns 'no surface' on GL TEXTURE scanout; supervisor captures via RFB Raw with QMP as fallback; --vnc-port 0 disables)"
+                    ));
+                }
             }
         }
 
@@ -1914,21 +1990,26 @@ impl AndroidSession {
         }
     }
 
-    /// QMP screendump (PNG preferred, PPM fallback). Returns a human-readable
-    /// result line for the report. Best-effort, never fails the caller:
-    /// uses a fresh QMP connection (capabilities renegotiated), writes to
-    /// the absolute form of `path` (creating parent dirs, defaulting the
-    /// base to the current directory), retries as PPM (`*.ppm`) if PNG
-    /// fails, and reports "not captured (...)" if QEMU has exited or QMP
-    /// cannot be reached.
+    /// Screendump to `path` (PNG form). Returns a human-readable
+    /// result line for the report. Best-effort, never fails the
+    /// caller (every failure is a "not captured/failed: ..." string
+    /// the step log records): writes the absolute form of `path`
+    /// (creating parent dirs, defaulting the base to the current
+    /// directory). When the run is headless-GL (see
+    /// `QemuConfig::vnc_port`), captures VNC-primary over a fresh
+    /// short-lived RFB connection — QMP screendump deterministically
+    /// fails "no surface" there once the guest scanout is a GL
+    /// texture — and falls back to the QMP path below on any VNC
+    /// error. The QMP path uses a fresh connection (capabilities
+    /// renegotiated), PNG preferred, PPM (`*.ppm`) if PNG fails,
+    /// and reports "not captured (...)" if QEMU has exited or QMP
+    /// cannot be reached. Signatures at every capture point
+    /// (45s/drive/late rounds, boot/install failure frames) are
+    /// unchanged.
     pub fn screendump(&mut self, path: &Path) -> String {
         if let Ok(Some(_status)) = self.child.try_wait() {
             return "not captured (QEMU not running)".to_string();
         }
-        let Ok(mut qmp) = QmpClient::connect(self.cfg.qmp_port, &mut self.child) else {
-            return "not captured (QMP connect failed)".to_string();
-        };
-        let _ = qmp.execute("qmp_capabilities");
         let abs = if path.is_absolute() {
             path.to_path_buf()
         } else {
@@ -1939,6 +2020,28 @@ impl AndroidSession {
         if let Some(parent) = abs.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
+        let mut vnc_err: Option<String> = None;
+        if let Some(port) = self.cfg.vnc_screendump_port() {
+            match crate::vnc_client::capture_png(port) {
+                Ok(png) => match std::fs::write(&abs, &png) {
+                    Ok(()) => {
+                        return format!("{} ({} bytes, VNC)", abs.display(), size_of(&abs));
+                    }
+                    Err(e) => vnc_err = Some(format!("write {}: {e}", abs.display())),
+                },
+                Err(e) => vnc_err = Some(e),
+            }
+        }
+        let vnc_note = |vnc_err: &Option<String>| -> String {
+            match vnc_err {
+                Some(e) => format!("; VNC also failed: {e}"),
+                None => String::new(),
+            }
+        };
+        let Ok(mut qmp) = QmpClient::connect(self.cfg.qmp_port, &mut self.child) else {
+            return format!("not captured (QMP connect failed){}", vnc_note(&vnc_err));
+        };
+        let _ = qmp.execute("qmp_capabilities");
         match qmp.execute_with_args(
             "screendump",
             serde_json::json!({"filename": abs.display().to_string(), "format": "png"}),
@@ -1951,7 +2054,7 @@ impl AndroidSession {
                     serde_json::json!({"filename": ppm.display().to_string(), "format": "ppm"}),
                 ) {
                     Ok(_) => format!("{} ({} bytes, PPM)", ppm.display(), size_of(&ppm)),
-                    Err(e2) => format!("failed: {e} / {e2}"),
+                    Err(e2) => format!("failed: {e} / {e2}{}", vnc_note(&vnc_err)),
                 }
             }
         }
@@ -3786,6 +3889,63 @@ mod tests {
         // No Linux-only render node is ever emitted.
         assert!(!joined.contains("rendernode"), "args: {joined}");
         assert!(!joined.contains("/dev/dri"), "args: {joined}");
+    }
+
+    #[test]
+    fn args_vnc_screendump_listener_only_for_headless_gl() {
+        // Headless GL (egl-headless shape): automatic -vnc listener
+        // on qmp_port + 1, alongside (never instead of) egl-headless.
+        let cfg = QemuConfig {
+            vga_device: Some("virtio-vga-gl".to_string()),
+            ..QemuConfig::default()
+        };
+        let joined = cfg.build_args().join(" ");
+        assert!(joined.contains("-vnc 127.0.0.1:4445"), "args: {joined}");
+        assert!(
+            joined.contains("-display egl-headless,gl=on"),
+            "args: {joined}"
+        );
+        // Explicit port wins over the automatic derivation.
+        let cfg = QemuConfig {
+            vga_device: Some("virtio-vga-gl".to_string()),
+            vnc_port: Some(5901),
+            ..QemuConfig::default()
+        };
+        let joined = cfg.build_args().join(" ");
+        assert!(joined.contains("-vnc 127.0.0.1:5901"), "args: {joined}");
+        // Some(0) disables the listener entirely.
+        let cfg = QemuConfig {
+            vga_device: Some("virtio-vga-gl".to_string()),
+            vnc_port: Some(0),
+            ..QemuConfig::default()
+        };
+        let joined = cfg.build_args().join(" ");
+        assert!(!joined.contains("-vnc"), "args: {joined}");
+        // Automatic bump skips this config's own adb port (4445 here).
+        let cfg = QemuConfig {
+            vga_device: Some("virtio-vga-gl".to_string()),
+            adb_hostfwd_port: Some(4445),
+            ..QemuConfig::default()
+        };
+        assert_eq!(cfg.vnc_screendump_port(), Some(4446));
+        // Non-GL headless and windowed GL never emit -vnc: only the
+        // egl-headless shadow surface feeds a VNC client real pixels.
+        for cfg in [
+            QemuConfig {
+                vga_device: Some("virtio-vga".to_string()),
+                ..QemuConfig::default()
+            },
+            QemuConfig {
+                headless: false,
+                vga_device: Some("virtio-vga-gl".to_string()),
+                ..QemuConfig::default()
+            },
+            QemuConfig::default(),
+        ] {
+            let joined = cfg.build_args().join(" ");
+            assert!(!joined.contains("-vnc"), "args: {joined}");
+            assert_eq!(cfg.vnc_screendump_port(), None);
+        }
     }
 
     #[test]
