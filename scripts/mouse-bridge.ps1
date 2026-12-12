@@ -1,5 +1,5 @@
-# mouse-bridge.ps1 - translate real mouse clicks in the QEMU window into
-# guest-side touch taps (adb input tap), seamlessly (no pointer grab).
+# mouse-bridge.ps1 - translate real mouse gestures in the QEMU window into
+# guest-side touch gestures (adb input tap/swipe), seamlessly (no pointer grab).
 #
 # WHY touch, not mouse: FGO's battle UI (Unity 2018 legacy input) reads only
 # Input.touches and ignores mouse-source (BTN_MOUSE) events - live-proven
@@ -17,6 +17,15 @@
 # an adb touch tap. Mouse MOVE events pass through, so the host cursor moves
 # normally and the user aims freely. Result: click = tap at the right spot,
 # no Ctrl+Alt+G, no grab, ever.
+#
+# GESTURES (press/release pairing lives in the pump):
+#   tap    quick press+release in place        -> adb input tap (on release)
+#   drag   press, move >= 8 px, release        -> adb input swipe start->end
+#   hold   press, >= 400 ms in place, release  -> adb input swipe x y x y dur
+#   wheel  scroll notches in window            -> adb input swipe fling; FGO's
+#          Unity UI reads touches only (BTN_MOUSE proven ignored), so scroll
+#          is replayed as a touch drag, never a mouse/scroll event. Wheel down
+#          moves content up = finger up.
 #
 # A one-time grab release is still attempted at startup (in case the window
 # was grabbed before the bridge started); the swallow keeps it released
@@ -81,6 +90,7 @@ public static class WinBridge {
     public const int WM_RBUTTONUP   = 0x0205;
     public const int WM_MBUTTONDOWN = 0x0207;
     public const int WM_MBUTTONUP   = 0x0208;
+    public const int WM_MOUSEWHEEL = 0x020A;
     public const uint PM_REMOVE = 0x0001;
 
     public static readonly ConcurrentQueue<int[]> Clicks = new ConcurrentQueue<int[]>();
@@ -109,14 +119,29 @@ public static class WinBridge {
                 msg == WM_MBUTTONDOWN || msg == WM_MBUTTONUP) {
                 MSLLHOOKSTRUCT d = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
                 if (IsInsideQemuClient(d.pt.X, d.pt.Y)) {
+                    // kind: 0 = left press, 1 = left release; aux = tick time.
+                    // The pump pairs press/release into tap/swipe/hold.
                     if (msg == WM_LBUTTONDOWN) {
-                        Clicks.Enqueue(new int[] { d.pt.X, d.pt.Y });
+                        Clicks.Enqueue(new int[] { d.pt.X, d.pt.Y, (int)d.time, 0 });
+                    } else if (msg == WM_LBUTTONUP) {
+                        Clicks.Enqueue(new int[] { d.pt.X, d.pt.Y, (int)d.time, 1 });
                     }
                     // SWALLOW: QEMU/SDL must never see this click, or it
                     // engages its pointer grab (relative mode) and warps the
                     // cursor to the window center. Swallowed here, the bridge
                     // delivers the click as an adb touch tap and the grab
                     // never happens - no Ctrl+Alt+G, ever.
+                    return (IntPtr)1;
+                }
+            }
+            if (msg == WM_MOUSEWHEEL) {
+                MSLLHOOKSTRUCT d = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
+                if (IsInsideQemuClient(d.pt.X, d.pt.Y)) {
+                    // SWALLOW too: SDL never forwards wheel without a grab
+                    // anyway; the pump replays notches as a touch fling.
+                    // aux = signed wheel delta (120 per notch).
+                    short delta = (short)(d.mouseData & 0xFFFF);
+                    Clicks.Enqueue(new int[] { d.pt.X, d.pt.Y, delta, 2 });
                     return (IntPtr)1;
                 }
             }
@@ -155,6 +180,9 @@ function Find-QemuWindow {
 }
 
 function Get-GuestSize {
+    # connect first: the hostfwd port only exists while QEMU runs, and adb
+    # does not auto-connect a serial it has never seen.
+    & $Adb connect $AdbSerial 2>$null | Out-Null
     $out = & $Adb -s $AdbSerial shell wm size 2>$null | Out-String
     # Prefer an active override (`wm size WxH`) over the physical panel: when
     # one is set the guest renders - and `input tap` interprets coordinates -
@@ -170,13 +198,43 @@ function Get-GuestSize {
     return $null
 }
 
+function Convert-ScreenToGuest {
+    # Screen px -> client frac -> guest px (wm size space). $null when the
+    # point is outside the client rect or the window is gone.
+    param([int]$sx, [int]$sy)
+    if ($script:hwnd -eq [IntPtr]::Zero) { return $null }
+    $pt = New-Object WinBridge+POINT
+    $pt.X = $sx; $pt.Y = $sy
+    [void][WinBridge]::ScreenToClient($script:hwnd, [ref]$pt)
+    $cliRect = New-Object WinBridge+RECT
+    [void][WinBridge]::GetClientRect($script:hwnd, [ref]$cliRect)
+    $cw = $cliRect.Right - $cliRect.Left
+    $ch = $cliRect.Bottom - $cliRect.Top
+    if ($pt.X -lt 0 -or $pt.X -ge $cw -or $pt.Y -lt 0 -or $pt.Y -ge $ch -or $cw -le 0 -or $ch -le 0) { return $null }
+    $fx = $pt.X / $cw
+    $fy = $pt.Y / $ch
+    $gx = [Math]::Max(0, [Math]::Min($guest.W - 1, [int][Math]::Round($fx * $guest.W)))
+    $gy = [Math]::Max(0, [Math]::Min($guest.H - 1, [int][Math]::Round($fy * $guest.H)))
+    return @{ Gx = $gx; Gy = $gy }
+}
+
 if (-not (Test-Path $Adb)) {
     Write-Error "adb not found at $Adb (pass -Adb ...)"
 }
-$guest = Get-GuestSize
-if (-not $guest) {
-    Write-Error "could not query guest screen size via adb ($AdbSerial); is the VM up?"
+# Patient startup: the bridge may be launched before the guest is up (or
+# before a VM restart) - retry the size query, and the pump's window
+# re-find handles a window that appears later. One resident bridge can
+# therefore follow QEMU across restarts without manual relaunch.
+$guest = $null
+$guestWaitS = 0
+while (-not $guest -and $guestWaitS -lt 300) {
+    $guest = Get-GuestSize
+    if (-not $guest) { Start-Sleep -Seconds 2; $guestWaitS += 2 }
 }
+if (-not $guest) {
+    Write-Error "could not query guest screen size via adb ($AdbSerial) within 300s; is the VM up?"
+}
+if ($guestWaitS -gt 0) { Write-Host "mouse-bridge: guest size acquired after ${guestWaitS}s" }
 
 function Test-Grabbed {
     if ($script:hwnd -eq [IntPtr]::Zero) { return $false }
@@ -244,10 +302,17 @@ if ($hwnd -ne [IntPtr]::Zero -and [WinBridge]::GetForegroundWindow() -eq $hwnd -
 }
 Write-Host "mouse-bridge: guest $($guest.W)x$($guest.H), window title ~ '$TitlePattern', adb serial $AdbSerial"
 if ($DryRun) { Write-Host "mouse-bridge: DRY RUN (no taps will be sent)" }
-Write-Host "mouse-bridge: running - click inside the QEMU window (swallowed -> adb tap); Ctrl+C to stop"
+Write-Host "mouse-bridge: running - click/drag/scroll inside the QEMU window (swallowed -> adb touch gestures); Ctrl+C to stop"
 
 $taps = 0
 $tapNo = 0
+$swipeNo = 0
+$holdNo = 0
+$scrollNo = 0
+$press = $null            # @{ X; Y; T } screen px + tick of the pending press
+$scrollAccum = 0          # wheel delta units accumulated since last flush
+$scrollDirty = $false
+$scrollPos = @(0, 0)      # screen px of the latest wheel event
 $msg = New-Object WinBridge+MSG
 
 try {
@@ -260,42 +325,93 @@ try {
             [void][WinBridge]::DispatchMessageW([ref]$msg)
         }
 
-        $clicked = $null
-        while ([WinBridge]::Clicks.TryDequeue([ref]$clicked)) {
-            $c = $clicked
+        $ev = $null
+        while ([WinBridge]::Clicks.TryDequeue([ref]$ev)) {
+            $c = $ev
             if ($hwnd -eq [IntPtr]::Zero) { $hwnd = Find-QemuWindow; [WinBridge]::QemuHwnd = $hwnd }
             if ($hwnd -eq [IntPtr]::Zero) { continue }
             if (-not [WinBridge]::IsWindowVisible($hwnd)) {
                 $hwnd = Find-QemuWindow; [WinBridge]::QemuHwnd = $hwnd
                 if ($hwnd -eq [IntPtr]::Zero) { continue }
             }
-            # The hook swallowed this click, so Windows never activated the
+            # The hook swallowed this event, so Windows never activated the
             # window; re-create click-to-focus (no-op if already focused).
             Focus-Qemu
 
-            $pt = New-Object WinBridge+POINT
-            $pt.X = $c[0]; $pt.Y = $c[1]
-            [void][WinBridge]::ScreenToClient($hwnd, [ref]$pt)
-            $cliRect = New-Object WinBridge+RECT
-            [void][WinBridge]::GetClientRect($hwnd, [ref]$cliRect)
-            $cw = $cliRect.Right - $cliRect.Left
-            $ch = $cliRect.Bottom - $cliRect.Top
-            if ($pt.X -lt 0 -or $pt.X -ge $cw -or $pt.Y -lt 0 -or $pt.Y -ge $ch -or $cw -le 0 -or $ch -le 0) { continue }
-
-            $fx = $pt.X / $cw
-            $fy = $pt.Y / $ch
-            $gx = [Math]::Max(0, [Math]::Min($guest.W - 1, [int][Math]::Round($fx * $guest.W)))
-            $gy = [Math]::Max(0, [Math]::Min($guest.H - 1, [int][Math]::Round($fy * $guest.H)))
-            $tapNo++
-            if ($DryRun) {
-                Write-Host ("[dry] tap #{0} guest({1},{2}) from screen({3},{4}) frac({5:F3},{6:F3})" -f $tapNo, $gx, $gy, $c[0], $c[1], $fx, $fy)
+            $kind = $c[3]
+            if ($kind -eq 0) {
+                # left press: remember it; the gesture completes on release
+                $press = @{ X = $c[0]; Y = $c[1]; T = $c[2] }
+                continue
+            }
+            if ($kind -eq 2) {
+                # wheel notch: accumulate; flush below as one touch fling
+                $scrollAccum += $c[2]
+                $scrollPos = @($c[0], $c[1])
+                $scrollDirty = $true
+                continue
+            }
+            # kind 1: left release -> complete the pending press's gesture
+            $p = $press
+            $press = $null
+            if (-not $p) { continue }
+            $a = Convert-ScreenToGuest $p.X $p.Y
+            if (-not $a) { continue }
+            $b = Convert-ScreenToGuest $c[0] $c[1]
+            if (-not $b) { $b = $a }
+            $movedHost = [Math]::Max([Math]::Abs($c[0] - $p.X), [Math]::Abs($c[1] - $p.Y))
+            $durMs = [int]$c[2] - [int]$p.T
+            if ($movedHost -ge 8) {
+                # drag -> touch swipe (duration = hold time, clamped)
+                $dur = [Math]::Max(30, [Math]::Min(2000, $durMs))
+                $swipeNo++
+                if ($DryRun) {
+                    Write-Host ("[dry] swipe #{0} guest({1},{2})->({3},{4}) {5}ms" -f $swipeNo, $a.Gx, $a.Gy, $b.Gx, $b.Gy, $dur)
+                } else {
+                    # async adb: Start-Process returns immediately so the pump
+                    # (and the LL hook it drives) is never stalled by the
+                    # ~50-150 ms adb round trip.
+                    Start-Process -FilePath $Adb -ArgumentList @("-s", $AdbSerial, "shell", "input", "swipe", "$($a.Gx)", "$($a.Gy)", "$($b.Gx)", "$($b.Gy)", "$dur") -NoNewWindow
+                    Write-Host ("swipe #{0} guest({1},{2})->({3},{4}) {5}ms" -f $swipeNo, $a.Gx, $a.Gy, $b.Gx, $b.Gy, $dur)
+                }
+            } elseif ($durMs -ge 400) {
+                # held without moving -> long-press (same-point swipe, timed)
+                $dur = [Math]::Max(400, [Math]::Min(3000, $durMs))
+                $holdNo++
+                if ($DryRun) {
+                    Write-Host ("[dry] hold #{0} guest({1},{2}) {3}ms" -f $holdNo, $a.Gx, $a.Gy, $dur)
+                } else {
+                    Start-Process -FilePath $Adb -ArgumentList @("-s", $AdbSerial, "shell", "input", "swipe", "$($a.Gx)", "$($a.Gy)", "$($a.Gx)", "$($a.Gy)", "$dur") -NoNewWindow
+                    Write-Host ("hold #{0} guest({1},{2}) {3}ms" -f $holdNo, $a.Gx, $a.Gy, $dur)
+                }
             } else {
-                # async adb: Start-Process returns immediately so the pump (and
-                # the LL hook it drives) is never stalled by the ~50-150 ms adb
-                # round trip.
-                Start-Process -FilePath $Adb -ArgumentList @("-s", $AdbSerial, "shell", "input", "tap", "$gx", "$gy") -NoNewWindow
-                $taps++
-                Write-Host ("tap #{0} guest({1},{2}) screen({3},{4})" -f $tapNo, $gx, $gy, $c[0], $c[1])
+                $tapNo++
+                if ($DryRun) {
+                    Write-Host ("[dry] tap #{0} guest({1},{2}) from screen({3},{4})" -f $tapNo, $a.Gx, $a.Gy, $c[0], $c[1])
+                } else {
+                    Start-Process -FilePath $Adb -ArgumentList @("-s", $AdbSerial, "shell", "input", "tap", "$($a.Gx)", "$($a.Gy)") -NoNewWindow
+                    Write-Host ("tap #{0} guest({1},{2}) screen({3},{4})" -f $tapNo, $a.Gx, $a.Gy, $c[0], $c[1])
+                }
+            }
+        }
+
+        # flush wheel accumulation: one touch fling per ~notch batch. Wheel
+        # down (notches < 0) must move content up = finger up = gy decreases.
+        if ($scrollDirty -and [Math]::Abs($scrollAccum) -ge 120) {
+            $notches = $scrollAccum / 120.0
+            $scrollAccum = 0
+            $scrollDirty = $false
+            $a = Convert-ScreenToGuest $scrollPos[0] $scrollPos[1]
+            if ($a) {
+                $gy2 = [Math]::Max(0, [Math]::Min($guest.H - 1, $a.Gy + [int][Math]::Round($notches * 120)))
+                $dur = [Math]::Max(60, [Math]::Min(300, [int][Math]::Abs($notches) * 100))
+                $scrollNo++
+                if ($DryRun) {
+                    Write-Host ("[dry] scroll #{0} guest({1},{2})->({1},{3}) {4}ms" -f $scrollNo, $a.Gx, $a.Gy, $gy2, $dur)
+                } else {
+                    Start-Process -FilePath $Adb -ArgumentList @("-s", $AdbSerial, "shell", "input", "swipe", "$($a.Gx)", "$($a.Gy)", "$($a.Gx)", "$gy2", "$dur") -NoNewWindow
+                    Write-Host ("scroll #{0} guest({1},{2})->({1},{3}) {4}ms" -f $scrollNo, $a.Gx, $a.Gy, $gy2, $dur)
+                }
             }
         }
 
