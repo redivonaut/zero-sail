@@ -12,9 +12,11 @@ evidence is not restated — see
   `Unexpected VP exit code 4` once the guest uses XSAVE/AVX.
 - **Cause:** A WHPX XSAVE bug on this host/QEMU build (comment in
   `src/main.rs`): `-cpu host`/`max` expose XSAVE state WHPX mishandles.
-- **Fix:** Keep the default `-cpu qemu64` (no XSAVE exposure) for
-  `boot-android`/`fgo-test`. Use `cargo run -- plan` to inspect the
-  exact command line before overriding `--cpu`.
+- **Fix:** Keep a no-XSAVE-exposure `qemu64`-family `-cpu` for
+  `boot-android`/`fgo-test` (the `bliss` profile default is the
+  enriched form; explicit `--cpu qemu64` overrides it). Use
+  `cargo run -- plan` to inspect the exact command line before
+  overriding `--cpu`.
 - **Update 2026-12-11:** Upstream QEMU merged XSAVE-state /
   CPUID[0xD] reporting fixes after 11.1.0 (commits `3e985595ce`,
   `b63d6420ad`) which reportedly resolve `failed to get xsave

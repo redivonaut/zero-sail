@@ -145,8 +145,10 @@ CRIWARE null-sample-rate failure. See
   [guests.md profile table](guests.md#profile-table)). There is no
   GPU passthrough in the recorded set-up.
 - **Display/input limits:** SDL `--window` plus headless QMP
-  screendumps and adb `input` taps are implemented; VNC is not
-  (README Phase 3).
+  screendumps and adb `input` taps are implemented, with an
+  automatic loopback VNC/RFB screendump fallback (`5269df8`) when
+  QMP returns `no surface` (egl-headless observability); interactive
+  VNC display is not implemented (README Phase 3).
 
 ## Is this affiliated with Aniplex or Delightworks?
 

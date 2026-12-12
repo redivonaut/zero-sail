@@ -22,14 +22,16 @@ this page does not restate blockers, it indexes them.
 | Reference host CPU | AMD Ryzen 7 5700X3D | **XSAVE caveat (below)** — results on other CPUs may differ. |
 | Linux accelerator | `kvm` | **Untested** — portable by design (`probe.rs` recommends it), no recorded guest runs. |
 | macOS accelerator | `hvf` | **Untested** — portable by design, no recorded guest runs. |
-| Software emulation | `tcg` | Tested only for Bliss 16 arm64 (slow; see §3). |
+| Software emulation | `tcg` | Tested only for the Bliss 16 arm64-v8a bundle (slow; see §3). |
 
 ### Host CPU caveat: WHPX + XSAVE (Ryzen 7 5700X3D reference host)
 
 On the reference host, `-cpu host`/`max` trip a WHPX XSAVE bug
-(`failed to get xsave state` / `Unexpected VP exit code 4`), so the
-default `-cpu qemu64` (no XSAVE exposure) is required for
-`boot-android`/`fgo-test` under WHPX, and Bliss 16's `ndk_translation`
+(`failed to get xsave state` / `Unexpected VP exit code 4`), so a
+no-XSAVE-exposure `qemu64`-family `-cpu` is required for
+`boot-android`/`fgo-test` under WHPX (the `bliss` profile default is
+the enriched form; explicit `--cpu qemu64` overrides it), and Bliss
+16's `ndk_translation`
 F16C path is broken under WHPX (VEX execution broken; same XSAVE
 limitation). Signatures and fixes:
 [troubleshooting.md](troubleshooting.md#whpx-crashes-with--cpu-host-or-max-xsave--vp-exit)

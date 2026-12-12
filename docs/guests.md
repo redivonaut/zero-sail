@@ -85,7 +85,7 @@ README qualify those defaults:
   reached the title screen (**Rank B**, 2026-12-11; login/Terminal/
   battle TODO — see README Bliss 15). See
   [troubleshooting.md](troubleshooting.md#whpx-crashes-with--cpu-host-or-max-xsave--vp-exit).
-- **Bliss 16 (arm64) needs TCG with `-cpu max`.** Under WHPX the
+- **Bliss 16's arm64 bundle needs TCG with `-cpu max`.** Under WHPX the
   `libndk_translation` path aborts on its F16C check
   (`HostPlatform::kHasF16C`), and exposing F16C/VEX features via `-cpu`
   only changes that to SIGILL at the F16C convert itself — VEX
