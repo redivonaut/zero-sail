@@ -2073,6 +2073,75 @@ fn logcat_highlights(log: &str) -> Vec<String> {
     hits[start..].to_vec()
 }
 
+/// True iff `logcat` contains a hard-fatal signature tied to game death:
+/// a libc `Fatal signal` line, a `Cannot process signal 4` (SIGILL, e.g.
+/// Bliss16 at ConvertF16F32), a `malloc(...) failed` line (Bliss15
+/// title-load bad_alloc), `bad_alloc`, or a `tombstone` marker. Needles
+/// match the spellings already used by the end-of-run classification
+/// (`tombstone` in `logcat_highlights`; signal/`UnityMain` lines in
+/// `run_fgo_test`). Deliberately narrow: a bare `signal` substring or a
+/// `failed` without `malloc(` does not count.
+fn has_fatal_game_signature(logcat: &str) -> bool {
+    logcat.contains("Fatal signal")
+        || logcat.contains("Cannot process signal 4")
+        || logcat.contains("bad_alloc")
+        || logcat.contains("tombstone")
+        || logcat
+            .lines()
+            .any(|l| l.contains("malloc(") && l.contains("failed"))
+}
+
+/// True iff the poll output lists a tombstone *filename* that was not
+/// in the pre-launch baseline listing. Filename-only lines (no
+/// whitespace) from the guest `ls | grep tombstone` are compared by
+/// exact name; logcat lines merely mentioning tombstone contain spaces
+/// and never count here (they feed `has_fatal_game_signature` instead).
+fn has_new_tombstone(poll_out: &str, baseline: &str) -> bool {
+    let known: Vec<&str> = baseline
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    poll_out.lines().any(|l| {
+        let t = l.trim();
+        t.starts_with("tombstone")
+            && !t.contains(|c: char| c.is_whitespace())
+            && !known.contains(&t)
+    })
+}
+
+/// Poll the guest once for a fatal game-death signature: pidof (context
+/// only — an empty pid alone never triggers, since pids change across
+/// restarts/transitions), a tombstone listing diffed against the
+/// pre-launch baseline (a stale tombstone from a previous crashed run
+/// on this persistent disk is in the baseline and must not trigger),
+/// and a bounded logcat grep run guest-side (toybox grep) so output
+/// stays tiny; the host re-checks the filtered output (filename-only
+/// tombstone lines removed) with `has_fatal_game_signature`.
+/// adb None/timeout reads as no-signal (false).
+fn fatal_game_signature_present(s: &AndroidSession, tombstone_baseline: &str) -> bool {
+    let out = s.adb_shell(
+        "pidof com.aniplex.fategrandorder; test -s /storage/emulated/0/Android/data/com.aniplex.fategrandorder/files/tombstone_00 && echo TOMB; ls /storage/emulated/0/Android/data/com.aniplex.fategrandorder/files/ 2>/dev/null | grep tombstone; logcat -d -t 200 | grep -E 'Fatal signal|Cannot process signal|bad_alloc|malloc.*failed|tombstone'",
+        Duration::from_secs(15),
+    );
+    match out {
+        Some(out) => {
+            let filtered: String = out
+                .lines()
+                .filter(|l| {
+                    let t = l.trim();
+                    !(t.starts_with("tombstone")
+                        && !t.contains(|c: char| c.is_whitespace()))
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            has_new_tombstone(&out, tombstone_baseline)
+                || has_fatal_game_signature(&filtered)
+        }
+        None => false,
+    }
+}
+
 /// Capture /proc/<pid> memory evidence (status Vm* lines + smaps_rollup +
 /// full maps) via adb into fgo-smaps-<label>.txt / fgo-maps-<label>.txt next
 /// to the screendumps; returns a one-line summary for the step log.
@@ -2500,6 +2569,15 @@ pub fn run_fgo_test(
         Duration::from_secs(15),
     );
     s.wait_seconds(Duration::from_secs(2));
+    // Baseline tombstone listing for the drive/late early-exit poll: a
+    // stale tombstone from a previous crashed run on this persistent
+    // disk must not trigger it; only a NEW tombstone file counts.
+    let tombstone_baseline = s
+        .adb_shell(
+            "ls /storage/emulated/0/Android/data/com.aniplex.fategrandorder/files/ 2>/dev/null | grep tombstone",
+            Duration::from_secs(10),
+        )
+        .unwrap_or_default();
     let launch_out = if cfg.skip_install {
         // Resume mode: FGO is already running in the restored snapshot;
         // a fresh LAUNCHER intent could reset the foreground activity
@@ -2814,6 +2892,13 @@ pub fn run_fgo_test(
         (0.50, 0.50, 20, "tap center (post-download prompt?)"),
         (0.50, 0.50, 25, "tap center (late transition?)"),
     ];
+    // Early exit on a fatal game crash: once a hard-fatal signature is
+    // seen in the drive/late loops (never during the launch-frames
+    // phase above), skip the remaining rounds and fall through to the
+    // final logcat dump + classification instead of burning minutes of
+    // taps/waits on a dead game. Applies identically to --skip-install
+    // resumed sessions shepherded through these same loops.
+    let mut fatal_early_exit = false;
     for (i, (fx, fy, wait, label)) in drive_taps.iter().enumerate() {
         tap(&mut s, *fx, *fy);
         s.steps
@@ -2822,6 +2907,13 @@ pub fn run_fgo_test(
         let sd = s.screendump(&screendump_dir.join(format!("fgo-drive-{}.png", i + 1)));
         s.steps.push(format!("screendump@drive{}: {sd}", i + 1));
         s.steps.push(capture_smaps(&s, screendump_dir, &format!("drive{}", i + 1)));
+        if fatal_game_signature_present(&s, &tombstone_baseline) {
+            s.steps.push(
+                "early exit: fatal game signature detected; skipping remaining rounds".to_string(),
+            );
+            fatal_early_exit = true;
+            break;
+        }
     }
     if let Some(df) = s.adb_shell("df -h /data; du -sh /data/data/com.aniplex.fategrandorder 2>/dev/null", Duration::from_secs(20)) {
         s.steps.push(format!(
@@ -2834,6 +2926,9 @@ pub fn run_fgo_test(
     // last drive tap). Watch longer for the splash to advance on its own
     // (slow shader/scene load vs true stall), tapping center occasionally.
     for i in 1..=late_rounds.max(1) {
+        if fatal_early_exit {
+            break;
+        }
         s.wait_seconds(Duration::from_secs(50));
         // Alternate center taps with the data-update START button position:
         // on slow guests (TCG) the dialog can appear well into the late
@@ -2847,6 +2942,13 @@ pub fn run_fgo_test(
         let sd = s.screendump(&screendump_dir.join(format!("fgo-late-{i}.png")));
         s.steps.push(format!("screendump@late{i}: {sd}"));
         s.steps.push(capture_smaps(&s, screendump_dir, &format!("late{i}")));
+        if fatal_game_signature_present(&s, &tombstone_baseline) {
+            s.steps.push(
+                "early exit: fatal game signature detected; skipping remaining rounds".to_string(),
+            );
+            fatal_early_exit = true;
+            break;
+        }
     }
     if let Some(out) = s.adb_shell(
         "du -sh /data/data/com.aniplex.fategrandorder /data/media/0/Android/data/com.aniplex.fategrandorder 2>/dev/null; ls /data/data/com.aniplex.fategrandorder/files 2>/dev/null | head; ls /storage/emulated/0/Android/data/com.aniplex.fategrandorder/files 2>/dev/null | head -20",
@@ -2858,7 +2960,7 @@ pub fn run_fgo_test(
         ));
     }
 
-    if s.serial_diag_sent {
+    if s.serial_diag_sent && !fatal_early_exit {
     // Second stall snapshot (late): compare UnityMain state/CPU growth and
     // socket states against the first snapshot (spin vs park discrimination).
     s.suppress_diag_resend = true;
@@ -2883,7 +2985,7 @@ pub fn run_fgo_test(
         }
     }
 
-    } else {
+    } else if !fatal_early_exit {
         s.steps.push("skipping stall snapshot2: no guest serial shell (diag never sent)".to_string());
     }
     // Re-query focus after driving (the 20 s value may be stale).
@@ -3289,5 +3391,84 @@ mod tests {
         bad[57] = 0x53;
         assert!(!sector_has_ext_magic(&bad));
         assert!(!sector_has_ext_magic(&[0u8; 10]));
+    }
+
+    #[test]
+    fn has_fatal_game_signature_matches_crash_needles() {
+        use super::has_fatal_game_signature;
+        // libc fatal-signal line (native crash).
+        assert!(has_fatal_game_signature(
+            "01-01 00:00:01.000  1234  5678 F libc : Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x0 in tid 5678 (UnityMain), pid 1234 (com.aniplex.fategrandorder)"
+        ));
+        // WHPX SIGILL at ConvertF16F32 (Bliss16).
+        assert!(has_fatal_game_signature(
+            "01-01 00:00:01.000  1234  5678 F libc : Cannot process signal 4 (SIGILL) in tid 5678 (UnityMain)"
+        ));
+        // Bliss15 title-load malloc failure.
+        assert!(has_fatal_game_signature(
+            "01-01 00:00:01.000  1234  5678 E art : malloc(16777240) failed"
+        ));
+        // C++ allocation failure aborting the process.
+        assert!(has_fatal_game_signature(
+            "01-01 00:00:01.000  1234  5678 F libc : terminate called after throwing an instance of 'std::bad_alloc'"
+        ));
+        // Tombstone marker as emitted in crash-buffer dumps.
+        assert!(has_fatal_game_signature(
+            "01-01 00:00:01.000  1234  5678 I DEBUG : tombstone_00 written for pid 1234"
+        ));
+    }
+
+    #[test]
+    fn has_fatal_game_signature_rejects_benign_lines() {
+        use super::has_fatal_game_signature;
+        assert!(!has_fatal_game_signature(""));
+        // Normal Unity startup / splash lines.
+        assert!(!has_fatal_game_signature(
+            "01-01 00:00:01.000  1234  5678 I Unity : SystemInfo CPU = x86_64, RAM = 8192 MB"
+        ));
+        assert!(!has_fatal_game_signature(
+            "01-01 00:00:01.000  1234  5678 I Unity : ApplicationInfo com.aniplex.fategrandorder version 2.0.0"
+        ));
+        // "signal" as an ordinary word, not a fatal-signal report.
+        assert!(!has_fatal_game_signature(
+            "01-01 00:00:01.000  1234  5678 I libc : signal handler registered for SIGCHLD"
+        ));
+        assert!(!has_fatal_game_signature(
+            "01-01 00:00:01.000  1234  5678 I ActivityManager : ProcessRecord designated as persistent"
+        ));
+        // malloc( without failure, and failure without malloc(.
+        assert!(!has_fatal_game_signature(
+            "01-01 00:00:01.000  1234  5678 D Unity : malloc(4096) requested for asset bundle"
+        ));
+        assert!(!has_fatal_game_signature(
+            "01-01 00:00:01.000  1234  5678 E Unity : failed to load asset bundle"
+        ));
+        // Ordinary allocation chatter, no bad_alloc.
+        assert!(!has_fatal_game_signature(
+            "01-01 00:00:01.000  1234  5678 I Unity : allocation tracking enabled"
+        ));
+        // Multi-line benign dump: both halves present but on different
+        // lines, so the same-line malloc+failed rule must not fire.
+        assert!(!has_fatal_game_signature(
+            "I Unity : malloc(4096) requested\nE Unity : download failed, retrying"
+        ));
+    }
+
+    #[test]
+    fn new_tombstone_detection_ignores_baseline() {
+        use super::has_new_tombstone;
+        let baseline = "tombstone_00\n";
+        // Stale tombstone from a previous run: in baseline, no trigger.
+        assert!(!has_new_tombstone("5459\ntombstone_00\n", baseline));
+        // A new tombstone file not in the baseline triggers.
+        assert!(has_new_tombstone("tombstone_01\n", baseline));
+        assert!(has_new_tombstone("tombstone_00\n", ""));
+        // Logcat lines merely mentioning tombstone contain spaces and
+        // never count as a new tombstone filename.
+        assert!(!has_new_tombstone(
+            "12-11 20:00:00.000  1234  5678 F DEBUG : tombstone_00 written",
+            ""
+        ));
+        assert!(!has_new_tombstone("", baseline));
     }
 }
