@@ -402,6 +402,8 @@ Measure on an **animated** screen (title art, not LOADING/disclaimer), untouched
     pid=$(pidof com.aniplex.fategrandorder); for d in /proc/$pid/task/*; do echo "== $(basename $d) $(cat $d/comm)"; cat $d/stat; done
 
   Write braced `${12}`-style field forms in the guest shell, never bare `$12` (`$12` expands as `${1}2`); divide tick deltas by `USER_HZ` (probe `getconf CLK_TCK`, else state the assumed 100) and elapsed seconds for cores/thread.
+- **Clean-segment check (2026-12-11 r4, Bliss 15 arm64 WHPX, untapped `--hold-open` dwell):** title (SF `--latency` BLAST layer, tail-40, 127/127 valid) median 32.711 ms = **30.57 FPS**, period identical; census 1.454 cores total, UnityMain 0.415. Battle dwell: median **30.57 FPS col2 / 28.65 col3**, period ~28.4 FPS; census 2.711 cores total, UnityMain 0.729. Ring-window/tail numbers, not by themselves sustained-FPS claims.
+- **Tail-slice bug found+fixed (r4 measurement script):** a PowerShell `..` precedence bug in the tail slice was fixed by computing `$tailStart`/`$tailEnd` first (`$allRows[$tailStart..$tailEnd]`); pre-fix tail slices should be recomputed, not quoted.
 
 ### What to expect
 

@@ -77,13 +77,15 @@ README qualify those defaults:
   (`0xdead0000`, its translator `die()` CPU-feature gate) under bare
   `qemu64`, so the `bliss` profile default adds exactly the missing
   SSE4.1/SSE4.2/POPCNT/AES/PCLMULQDQ features (plus explicit `+ssse3`)
-  — the arm64 bundle only reaches the download with them. Those
+  — the arm64 bundle only gets past that gate with them. Those
   features are additive on the same `qemu64` base, so the WHPX XSAVE
   constraint is unchanged; `--cpu qemu64` restores the bare model
   explicitly (e.g. to reproduce the historical bare-default ARM32
-  experiments). With that enriched default the Bliss 15 arm64 bundle
-  reached the title screen (**Rank B**, 2026-12-11; login/Terminal/
-  battle TODO — see README Bliss 15). See
+  experiments). With that enriched default (validated live in r4
+  with no explicit `--cpu`) the Bliss 15 arm64 bundle reached
+  combat-resolved tutorial battle (**Rank EX**, 2026-12-11; title
+  22:26:37, login 22:27:32, `BattleScene` 22:28:18 — see README
+  Bliss 15). See
   [troubleshooting.md](troubleshooting.md#whpx-crashes-with--cpu-host-or-max-xsave--vp-exit).
 - **Bliss 16's arm64 bundle needs TCG with `-cpu max`.** Under WHPX the
   `libndk_translation` path aborts on its F16C check

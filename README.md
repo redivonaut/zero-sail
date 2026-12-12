@@ -20,9 +20,13 @@ Not a finished product; see the rank scale below.
   (software emulation, slow), FGO reached **Rank B** (title rendered,
   touch verified) and **Rank D** (login reached on a fresh install:
   `TopLogin` completed, tutorial flow entered through to
-  `BattleScene` setup). Bliss 15 remains at Rank C+ with Rank B−
-  attempted (title loading reached, title never rendered). Rank EX
-  was not assessed — see [Phase 4 results](#phase-4-results-so-far).
+  `BattleScene` setup). Bliss 15 ARM32 remains at Rank C+ with
+  Rank B− attempted (title loading reached, title never rendered).
+  On Bliss 15 arm64 WHPX (enriched default `-cpu`; 2026-12-11 r4)
+  FGO passed Rank B/D to **Rank EX** — login completed, Terminal
+  intro story skipped, tutorial battle entered and combat
+  resolved. (Rank EX on the Bliss 16/TCG path above was not
+  claimed.) See [Phase 4 results](#phase-4-results-so-far).
 - **How to try it:** see [Usage](#usage) below. You supply your own FGO
   splits and Android images — nothing proprietary is bundled or downloaded.
 
@@ -55,8 +59,10 @@ Not a finished product; see the rank scale below.
       FGO splits, launch, classify from screendumps + logcat.
       **Result so far: Rank A solid wherever the bundle launches; Rank C+
       (1.37 GB download completes) on Bliss 15 ARM32 (Rank B− attempted:
-      title loading reached, title never rendered); on Bliss 16 under
-      TCG, Rank B (title rendered, touch verified) and Rank D (login
+      title loading reached, title never rendered); on Bliss 15 arm64
+      WHPX (enriched default `-cpu`), Rank EX (2026-12-11 r4: login
+      completed, tutorial battle entered, combat resolved); on Bliss 16
+      under TCG, Rank B (title rendered, touch verified) and Rank D (login
       reached on a fresh install, 2026-12-11).** Details and evidence:
       [Phase 4 results](#phase-4-results-so-far) below.
 - [ ] **Phase 5 — packaging / first-run UX** (planned): a release
@@ -75,7 +81,7 @@ dialog (1.37 GB) → title → login/tutorial.
 |---|---|---|---|---|
 | Android-x86 9.0-r2 | armeabi-v7a | WHPX | Disclaimer (Rank A) | Post-disclaimer stall, see below |
 | Bliss 15.9.2 (Android 12) | armeabi-v7a | WHPX | Download complete (Rank C+) | Title-load crash: 32-bit VA exhaustion |
-| Bliss 15.9.2 | arm64-v8a | WHPX, enriched `-cpu` (see Bliss 15 below) | Title reached (Rank B) | Bare `qemu64` dies instantly (`0xdead0000`); login/Terminal/battle TODO |
+| Bliss 15.9.2 | arm64-v8a | WHPX, enriched default `-cpu` (see Bliss 15 below) | Battle entered + combat resolved (Rank EX, 2026-12-11 r4) | Bare `qemu64` dies instantly (`0xdead0000`) |
 | Bliss 16.9.7 (Android 13) | arm64-v8a | WHPX | Installs only | `ndk_translation` F16C check; SIGILL if VEX exposed |
 | Bliss 16.9.7 | arm64-v8a | TCG, `-cpu max` | Login reached — tutorial flow to `BattleScene` setup (Rank B title rendered + Rank D login) | TCG load times (~15 min title LOADING); WHPX arm64 blocked upstream |
 
@@ -295,8 +301,27 @@ region — and the thread census was unsaturated: UnityMain
 0.38 core, UnityGfxDeviceW ~0.9 core, 1.38 cores total of 4.
 A windowed user-drive session the same evening recorded Rank A
 (`fgo-test` OK) with the download of the rolled asset set in
-progress (66.9% at close). Login completion, Terminal, and
-battle on this path remain **TODO**.
+progress (66.9% at close). **R4 (2026-12-11) — Rank EX on this
+path:** the download of the current 1.37 GB asset set completed
+inside the `--hold-open` park of
+`fgo-test --guest bliss --apk-dir images/fgo/arm64_v8a --no-reinstall --no-drive-taps --hold-open`
+(no explicit `--cpu` — the enriched `bliss` profile default,
+validated live). Title was reached (`TitleScene` 22:26:37). On
+the clean title segment (untapped dwell, SF `--latency` BLAST
+layer, tail-40, 127/127 valid) the median present interval was
+32.711 ms = **30.57 FPS** (period identical); census total
+1.454 cores, UnityMain 0.415. Tap-through then completed login
+(`TopLoginRequest:requestCompleted` 22:27:32), skipped the
+Terminal intro story, and reached `BattleScene` (22:28:18) →
+TIPS LOADING → battle first frame (tutorial mock battle,
+Berserker 100,000 HP) at ~22:29–22:30. **Battle dwell FPS:
+median 30.57 FPS col2 / 28.65 col3, period ~28.4 FPS; census
+2.711 cores, UnityMain 0.729.** Combat executes: Attack →
+3-card select → 3rd Attack Arts animation; enemy HP
+100,000 → 92,713; Saber NP 0% → 5% — battle entered and combat
+resolved (**Rank EX**, beyond Rank D). Post-download checkpoint
+saved: `images/checkpoints/bliss-data-post-download-arm64-r4.qcow2`
+(sha256 `09FBD886...7927` MATCH, as recorded).
 
 ### Bliss 16 — x86_64 guest; arm64 bundle needs TCG on this host
 
@@ -506,7 +531,7 @@ despite the B/C lettering). Modifiers: + = milestone fully completed
       documented rejection is a valid result)
 - **EX** — beyond the standard scale: reserved for results past Rank D
       (e.g. sustained tutorial/gameplay). Unquantifiable/outside this
-      ladder; not assessed or reached in this prototype.
+      ladder; reached on Bliss 15 arm64 WHPX (2026-12-11 r4).
 
 ## Prerequisites (Phase 1+)
 
