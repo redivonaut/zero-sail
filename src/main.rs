@@ -20,7 +20,7 @@ zero-sail — research prototype: run FGO under QEMU from Rust
 USAGE:
   zero-sail probe [--json]     Hardware/OS probe; recommends a QEMU accelerator
   zero-sail check-qemu         Locate qemu-system-x86_64 and print its version
-  zero-sail plan [--accel A] [--memory MB] [--smp N]
+  zero-sail plan [--accel A] [--memory MB] [--smp N] [--window] [--vga-device D]
                              Print the QEMU command line that would be run (dry run)
   zero-sail smoke [--accel A] [--memory MB] [--smp N]
                              Spawn QEMU (no guest), QMP status check, clean quit
@@ -35,7 +35,7 @@ USAGE:
                              [--cdrom P] [--disk P] [--serial-log P]
                              [--screendump P] [--serial-port N] [--append S] [--adb-port N]
                              [--net-device D] [--accel A] [--memory MB]
-                             [--smp N] [--cpu C] [--machine M] [--window] [--no-grab]
+                             [--smp N] [--cpu C] [--machine M] [--window] [--vga-device D] [--no-grab]
                              [--loadvm TAG] [--snapshot-after-boot TAG] [--snapshot-before-shutdown TAG]
                              Boot Android-x86 9 live image headlessly;
                              PASS iff adb reports sys.boot_completed=1
@@ -49,7 +49,7 @@ USAGE:
                              [--kernel P] [--initrd P] [--cdrom P] [--disk P]
                              [--serial-log P] [--serial-port N] [--append S]
                              [--adb-port N] [--net-device D] [--accel A]
-                             [--memory MB] [--smp N] [--cpu C] [--machine M] [--window] [--no-grab]
+                             [--memory MB] [--smp N] [--cpu C] [--machine M] [--window] [--vga-device D] [--no-grab]
                              [--loadvm TAG] [--snapshot-after-boot TAG] [--snapshot-before-shutdown TAG]
                              [--skip-install]
                              Phase 4 discrimination test: install the APK
@@ -86,6 +86,8 @@ With no subcommand, `probe` runs.
 /// Apply the shared `QemuConfig` flags to `cfg` and return it: `--accel`,
 /// `--memory` (MB), `--smp`, `--cpu`, `--machine`, `--audio-device`
 /// (`none` clears it), `--window` (clears `headless` for an SDL window),
+/// `--vga-device` (device model replacing QEMU's default VGA, e.g.
+/// `virtio-vga-gl` for VirGL; see `QemuConfig::vga_device`),
 /// `--no-grab` (absolute usb-tablet pointer; SDL won't capture),
 /// `--loadvm`, `--snapshot-after-boot`, `--snapshot-before-shutdown`, and
 /// `--skip-install` (`fgo-test` resume mode; see `QemuConfig::skip_install`).
@@ -138,6 +140,12 @@ fn parse_config_args(args: &[String], mut cfg: QemuConfig) -> QemuConfig {
                 // SDL window instead of headless display (interactive use;
                 // screendump-driven runs stay the default).
                 cfg.headless = false;
+            }
+            "--vga-device" => {
+                if let Some(v) = next {
+                    cfg.vga_device = Some(v.clone());
+                }
+                i += 1;
             }
             "--no-grab" => {
                 // Absolute usb-tablet pointer + show-cursor: host

@@ -527,6 +527,9 @@ def run_integrated(args, stats_queue, stop):
     it; closing restores the QEMU window title, which is also updated
     with the live FPS~ value while running.
     """
+    # Hide before any Tk window exists (main() already does this;
+    # idempotent, and covers direct callers of run_integrated()).
+    _hide_console_window()
     try:
         import tkinter as tk
     except ImportError:
@@ -894,10 +897,14 @@ def main(argv=None):
     parser.add_argument("--integrate", action="store_true",
                         help="transparent click-through graph panel "
                              "aligned to the QEMU window (also sets its "
-                             "title to the live FPS~; Esc closes)")
+                             "title to the live FPS~; Esc closes; hides "
+                             "this process's console window by default "
+                             "on Windows, like --hide-console)")
     parser.add_argument("--hide-console", action="store_true",
                         help="hide this process's console window "
-                             "(Windows; or launch with pythonw)")
+                             "(Windows; default in --integrate mode, "
+                             "no-op if already hidden; or launch with "
+                             "pythonw)")
     parser.add_argument("--panel-width", type=int, default=384,
                         help="integrated panel width px, 260-1200 "
                              "(default: 384)")
@@ -923,7 +930,14 @@ def main(argv=None):
         parser.error("--panel-width must be between 260 and 1200")
     if not 170 <= args.panel_height <= 1200:
         parser.error("--panel-height must be between 170 and 1200")
-    if args.hide_console:
+    # Integrated mode aligns the panel to the QEMU window, so the
+    # console window would sit next to it for the whole run; hide it
+    # by default there (before the worker thread and any Tk window
+    # exist). Explicit --hide-console keeps working in the other
+    # modes; hiding is idempotent, and --no-window (console stats) is
+    # unchanged unless --integrate is also given (main dispatches
+    # integrated mode first).
+    if args.hide_console or args.integrate:
         _hide_console_window()
 
     stats_queue = queue.Queue()

@@ -67,6 +67,19 @@ pub struct QemuConfig {
     /// `grab=` display property on SDL or GTK — verified by dummy
     /// launches failing with "Parameter 'grab' is unexpected".)
     pub sdl_grab: bool,
+    /// VGA/display device model (e.g. "virtio-vga-gl" for VirGL).
+    /// None (default) emits no `-vga` arg at all, leaving QEMU's
+    /// default std VGA in place (byte-identical to the historical
+    /// command line). Some(dev) emits `-vga none` plus
+    /// `-device <dev>` to suppress that default and attach the
+    /// requested device instead. When windowed and `dev` contains
+    /// "gl", the display becomes `-display sdl,gl=on` (combined
+    /// with `show-cursor=on` under `--no-grab`); headless stays
+    /// `-display none`.
+    /// NOTE: QMP screendump of a GL/VirGL surface is unverified
+    /// (may be black) — a VirGL experiment may need `--window`
+    /// plus screencap bursts instead of headless screendumps.
+    pub vga_device: Option<String>,
     /// Direct kernel boot (Phase 2a): -kernel/-initrd/-append. None = no guest.
     pub kernel: Option<PathBuf>,
     pub initrd: Option<PathBuf>,
@@ -139,6 +152,7 @@ impl Default for QemuConfig {
             qmp_port: 4444,
             headless: true,
             sdl_grab: true,
+            vga_device: None,
             kernel: None,
             initrd: None,
             append: None,
@@ -163,6 +177,24 @@ impl Default for QemuConfig {
 impl QemuConfig {
     /// Command-line arguments (excluding the binary itself).
     pub fn build_args(&self) -> Vec<String> {
+        // Windowed SDL only gains `gl=on` for a GL-capable VGA device
+        // (e.g. virtio-vga-gl/VirGL); headless stays `none` regardless,
+        // and the default (no vga_device) shapes are unchanged.
+        let gl_display = self
+            .vga_device
+            .as_deref()
+            .map_or(false, |dev| dev.contains("gl"));
+        let display = if self.headless {
+            "none".to_string()
+        } else if gl_display && self.sdl_grab {
+            "sdl,gl=on".to_string()
+        } else if gl_display {
+            "sdl,gl=on,show-cursor=on".to_string()
+        } else if self.sdl_grab {
+            "sdl".to_string()
+        } else {
+            "sdl,show-cursor=on".to_string()
+        };
         let mut args = vec![
             "-accel".to_string(),
             self.accel.clone(),
@@ -171,13 +203,7 @@ impl QemuConfig {
             "-smp".to_string(),
             self.smp.to_string(),
             "-display".to_string(),
-            if self.headless {
-                "none".to_string()
-            } else if self.sdl_grab {
-                "sdl".to_string()
-            } else {
-                "sdl,show-cursor=on".to_string()
-            },
+            display,
             // QMP (QEMU Monitor Protocol) over localhost TCP — used
             // later for screendumps, status queries, and shutdown.
             // server=on,wait=off is the modern spelling of server,nowait.
@@ -221,6 +247,14 @@ impl QemuConfig {
         if let Some(cpu) = &self.cpu {
             args.push("-cpu".to_string());
             args.push(cpu.clone());
+        }
+        if let Some(dev) = &self.vga_device {
+            // Suppress QEMU's default VGA, then attach the requested
+            // device (dev may carry its own ",prop=..." suffix).
+            args.push("-vga".to_string());
+            args.push("none".to_string());
+            args.push("-device".to_string());
+            args.push(dev.clone());
         }
         if let Some(cdrom) = &self.cdrom {
             args.push("-drive".to_string());
@@ -292,7 +326,14 @@ pub struct QemuInfo {
 }
 
 fn version_of(candidate: &Path) -> Option<String> {
-    let out = Command::new(candidate).arg("--version").output().ok()?;
+    let mut cmd = Command::new(candidate);
+    cmd.arg("--version");
+    // --version probes run one console-subsystem binary per candidate
+    // (qemu-system/adb); from a windowed parent each would otherwise
+    // flash its own console window. Output is already piped by
+    // `.output()`, so CREATE_NO_WINDOW only suppresses the window.
+    apply_no_window(&mut cmd);
+    let out = cmd.output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -344,10 +385,93 @@ pub fn locate_qemu() -> Option<QemuInfo> {
     None
 }
 
-/// Spawn QEMU with the given config. Stdout/stderr are inherited so QEMU's
-/// own errors (e.g. a WHPX failure) are visible in our console.
+/// Windows `CREATE_NO_WINDOW` creation flag (0 elsewhere): spawn a
+/// console-subsystem child (`qemu-system-*.exe`, `qemu-img.exe`,
+/// `adb.exe`) without allocating a console window for it. Without this,
+/// a windowed (GUI) parent gets a NEW visible console window for the
+/// child that stays open next to QEMU's SDL window for the child's
+/// whole lifetime; from a terminal parent the child merely shares
+/// that console, which is why the extra window only shows up when
+/// zero-sail itself is launched windowed (double-clicked .exe).
+#[allow(dead_code)] // referenced only by the Windows apply path / tests elsewhere
+fn no_window_creation_flags() -> u32 {
+    if cfg!(windows) {
+        0x0800_0000 // CREATE_NO_WINDOW
+    } else {
+        0
+    }
+}
+
+/// Apply `CREATE_NO_WINDOW` on Windows; no-op elsewhere
+/// (`CommandExt::creation_flags` is Windows-only).
+#[cfg(windows)]
+fn apply_no_window(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(no_window_creation_flags());
+}
+#[cfg(not(windows))]
+fn apply_no_window(_cmd: &mut Command) {}
+
+/// Drain one piped QEMU stdio stream to `dst` on a side thread until
+/// EOF (QEMU exit). Write errors are discarded (e.g. a windowed
+/// parent whose stderr handle goes nowhere) so a broken sink can
+/// never block QEMU on a full pipe buffer.
+fn forward_piped_stdio<R, W>(mut src: R, mut dst: W)
+where
+    R: Read + Send + 'static,
+    W: Write + Send + 'static,
+{
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 8192];
+        loop {
+            match src.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let _ = dst.write_all(&buf[..n]);
+                    let _ = dst.flush();
+                }
+            }
+        }
+    });
+}
+
+/// Windows stdio for a QEMU spawn: stdin from null, stdout/stderr
+/// piped (forwarded to our own stdout/stderr by `spawn_qemu`). With
+/// `CREATE_NO_WINDOW` the child gets no console of its own, so the
+/// pipes — not inherited console handles, whose behaviour under
+/// `CREATE_NO_WINDOW` is unreliable — carry its diagnostics. The
+/// serial log (file or socket) and QMP are QEMU args/sockets, not
+/// stdio, so neither flow is affected. No-op on non-Windows, where
+/// stdio stays inherited exactly as before.
+#[cfg(windows)]
+fn configure_qemu_stdio(cmd: &mut Command) {
+    use std::process::Stdio;
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    apply_no_window(cmd);
+}
+#[cfg(not(windows))]
+fn configure_qemu_stdio(_cmd: &mut Command) {}
+
+/// Spawn QEMU with the given config. On Windows the child is spawned
+/// with `CREATE_NO_WINDOW` and piped stdio forwarded to this
+/// process's stdout/stderr (see `configure_qemu_stdio`), so QEMU's
+/// own errors (e.g. a WHPX failure) stay visible in our terminal —
+/// when we have one — without a second console window appearing
+/// next to the SDL window. Elsewhere stdout/stderr are inherited.
 pub fn spawn_qemu(binary: &Path, cfg: &QemuConfig) -> std::io::Result<Child> {
-    Command::new(binary).args(cfg.build_args()).spawn()
+    let mut cmd = Command::new(binary);
+    cmd.args(cfg.build_args());
+    configure_qemu_stdio(&mut cmd);
+    let mut child = cmd.spawn()?;
+    if let Some(out) = child.stdout.take() {
+        forward_piped_stdio(out, std::io::stdout());
+    }
+    if let Some(err) = child.stderr.take() {
+        forward_piped_stdio(err, std::io::stderr());
+    }
+    Ok(child)
 }
 
 /// Minimal QMP (QEMU Monitor Protocol) client over TCP.
@@ -745,6 +869,10 @@ fn run_with_timeout(
         .open(&err_path)
         .ok()?;
     cmd.stdout(out_file).stderr(err_file);
+    // adb/qemu-img are console-subsystem binaries whose output already
+    // goes to the temp files above; CREATE_NO_WINDOW (Windows) keeps
+    // a windowed parent from flashing a console window for each.
+    apply_no_window(cmd);
     let mut child = cmd.spawn().ok()?;
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -2950,6 +3078,59 @@ mod tests {
     }
 
     #[test]
+    fn args_default_has_no_vga_override() {
+        // Default (vga_device=None): no `-vga` at all, QEMU's default
+        // std VGA applies, exactly as before this plumbing existed.
+        let joined = QemuConfig::default().build_args().join(" ");
+        assert!(!joined.contains("-vga"), "args: {joined}");
+        assert!(!joined.contains("virtio-vga-gl"), "args: {joined}");
+    }
+
+    #[test]
+    fn args_vga_device_headless_suppresses_default_vga() {
+        let cfg = QemuConfig {
+            vga_device: Some("virtio-vga-gl".to_string()),
+            ..QemuConfig::default()
+        };
+        let joined = cfg.build_args().join(" ");
+        assert!(joined.contains("-vga none"), "args: {joined}");
+        assert!(joined.contains("-device virtio-vga-gl"), "args: {joined}");
+        // Headless stays headless even for a GL device.
+        assert!(joined.contains("-display none"), "args: {joined}");
+        assert!(!joined.contains("sdl"), "args: {joined}");
+    }
+
+    #[test]
+    fn args_vga_gl_windowed_enables_sdl_gl() {
+        let cfg = QemuConfig {
+            headless: false,
+            vga_device: Some("virtio-vga-gl".to_string()),
+            ..QemuConfig::default()
+        };
+        let joined = cfg.build_args().join(" ");
+        assert!(joined.contains("-display sdl,gl=on"), "args: {joined}");
+        assert!(joined.contains("-vga none"), "args: {joined}");
+        assert!(joined.contains("-device virtio-vga-gl"), "args: {joined}");
+    }
+
+    #[test]
+    fn args_vga_gl_windowed_no_grab_combines_display_properties() {
+        let cfg = QemuConfig {
+            headless: false,
+            sdl_grab: false,
+            vga_device: Some("virtio-vga-gl".to_string()),
+            ..QemuConfig::default()
+        };
+        let joined = cfg.build_args().join(" ");
+        assert!(
+            joined.contains("-display sdl,gl=on,show-cursor=on"),
+            "args: {joined}"
+        );
+        assert!(joined.contains("gl=on"), "args: {joined}");
+        assert!(joined.contains("show-cursor=on"), "args: {joined}");
+    }
+
+    #[test]
     fn args_include_guest_boot_when_configured() {
         let cfg = QemuConfig {
             kernel: Some(PathBuf::from("images/vmlinuz-virt")),
@@ -3056,6 +3237,19 @@ mod tests {
             !joined.contains("skip-install") && !joined.contains("skip_install"),
             "skip_install must not emit a QEMU arg: {joined}"
         );
+    }
+
+    #[test]
+    fn no_window_creation_flags_match_platform() {
+        // CREATE_NO_WINDOW (0x0800_0000) on Windows so spawned
+        // console-subsystem children (qemu-system) get no console
+        // window of their own next to the SDL window; 0 elsewhere.
+        let flags = super::no_window_creation_flags();
+        if cfg!(windows) {
+            assert_eq!(flags, 0x0800_0000, "CREATE_NO_WINDOW");
+        } else {
+            assert_eq!(flags, 0);
+        }
     }
 
     #[test]

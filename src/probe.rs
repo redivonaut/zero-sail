@@ -109,9 +109,16 @@ fn cpu_virtualization() -> (bool, Option<bool>, Option<bool>) {
 #[cfg(windows)]
 fn enrich_disk_kinds(disks: &mut [DiskInfo]) {
     const SCRIPT: &str = r##"$media = @{}; Get-PhysicalDisk | ForEach-Object { $media[$_.FriendlyName.Trim()] = $_.MediaType }; $modelByIndex = @{}; Get-CimInstance Win32_DiskDrive | ForEach-Object { $modelByIndex[[int]$_.Index] = $_.Model.Trim() }; Get-CimInstance Win32_LogicalDiskToPartition | ForEach-Object { $part = $_.Antecedent.DeviceID; $drive = $_.Dependent.DeviceID; if ($part -match 'Disk #(\d+),') { $model = $modelByIndex[[int]$Matches[1]]; $kind = $media[$model]; if ($kind) { "$drive`t$kind" } } }"##;
-    let Ok(out) = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT])
-        .output()
+    let mut cmd = std::process::Command::new("powershell");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT]);
+    // This fn is Windows-only: CREATE_NO_WINDOW keeps powershell.exe
+    // from flashing a console window when the parent is windowed.
+    // `.output()` already pipes stdout/stderr, so nothing is lost.
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let Ok(out) = cmd.output()
     else {
         return;
     };
