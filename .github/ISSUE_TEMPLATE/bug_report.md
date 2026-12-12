@@ -58,7 +58,7 @@ contains account material. Never attach APKs, ISOs, or disk images.
 Use Rank terminology (not Tier): S = Android boots, A = FGO launches,
 C = asset download progresses, B = title renders, D = login reached.
 Modifiers: + fully completed, − entered but not achieved.
-See README "Rank scale". No guest has reached Rank B or D yet.
+See README "Rank scale" and the Phase 4 results table for current status.
 -->
 
 ## Anything else

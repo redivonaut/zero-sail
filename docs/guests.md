@@ -65,41 +65,36 @@ bare `qemu64` for `android-x86` and `bliss16`, and — for `bliss`
 `qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+aes,+pclmulqdq` (still no
 XSAVE/AVX/F16C exposure; `--cpu C` overrides any profile default
 wholesale, and a pre-spawn note names the enriched default when it
-applies). Two host-specific constraints recorded in the code and
-README qualify those defaults:
+applies). Two host-specific constraints qualify those defaults:
 
-- **`qemu64` (no XSAVE) is mandatory under WHPX on the tested
-  host/QEMU build.** `-cpu host`/`max` trip a WHPX XSAVE bug
-  (`failed to get xsave state` / `Unexpected VP exit code 4` once the
-  guest uses XSAVE/AVX), while `qemu64` exposes no XSAVE and boots
-  cleanly (comment in `main.rs`). Bliss 15 is the one exception to
-  the *bare* form: its in-system Houdini64 dies instantly
-  (`0xdead0000`, its translator `die()` CPU-feature gate) under bare
-  `qemu64`, so the `bliss` profile default adds exactly the missing
-  SSE4.1/SSE4.2/POPCNT/AES/PCLMULQDQ features (plus explicit `+ssse3`)
-  — the arm64 bundle only gets past that gate with them. Those
-  features are additive on the same `qemu64` base, so the WHPX XSAVE
-  constraint is unchanged; `--cpu qemu64` restores the bare model
-  explicitly (e.g. to reproduce the historical bare-default ARM32
-  experiments). With that enriched default (validated live in r4
-  with no explicit `--cpu`) the Bliss 15 arm64 bundle reached
-  combat-resolved tutorial battle (**Rank EX**, 2026-12-11; title
-  22:26:37, login 22:27:32, `BattleScene` 22:28:18 — see README
-  Bliss 15). See
+- **WHPX needs `qemu64` (no XSAVE) on this host.** `-cpu host`/`max`
+  trip a WHPX XSAVE bug; `qemu64` exposes no XSAVE and boots cleanly
+  (comment in `main.rs`). See
   [troubleshooting.md](troubleshooting.md#whpx-crashes-with--cpu-host-or-max-xsave--vp-exit).
-- **Bliss 16's arm64 bundle needs TCG with `-cpu max`.** Under WHPX the
-  `libndk_translation` path aborts on its F16C check
-  (`HostPlatform::kHasF16C`), and exposing F16C/VEX features via `-cpu`
-  only changes that to SIGILL at the F16C convert itself — VEX
-  execution is broken under WHPX on this host (README). The
-  known-working form is therefore
-  `cargo run -- fgo-test --guest bliss16 --accel tcg --cpu max ...`
-  (see [README Usage](../README.md#usage)); expect a slow,
-  software-emulated run. Snapshot tags must then encode that
-  accel/cpu tuple — see [snapshots.md](snapshots.md). The `bliss`
-  enriched default must never be applied here: under TCG the
-  `qemu64,...` string would replace the required `max` model and
-  break restore of every `bliss16-tcg-max-*` snapshot, so the
+- **Bliss 15 is the one exception to the *bare* form.** Its in-system
+  Houdini64 dies instantly (`0xdead0000`, a CPU-feature gate) under
+  bare `qemu64`, so the `bliss` profile default adds exactly the
+  missing SSE4.1/SSE4.2/POPCNT/AES/PCLMULQDQ features (plus explicit
+  `+ssse3`). The load-bearing string is
+  `qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+aes,+pclmulqdq` (do not
+  trim).
+- **The additions keep the same `qemu64` base.** They are additive,
+  so the WHPX XSAVE constraint is unchanged; `--cpu qemu64` restores
+  the bare model explicitly (e.g. to reproduce the historical
+  bare-default ARM32 experiments). Validated live in r4 (Rank EX,
+  2026-12-11) with no explicit `--cpu`; see
+  [README Bliss 15](../README.md#bliss-15--download-completes-title-load-crashes-arm32).
+- **Bliss 16's arm64 bundle needs `--accel tcg --cpu max` on this
+  host.** Under WHPX the `libndk_translation` path aborts on its
+  F16C check, and exposing F16C/VEX features via `-cpu` only changes
+  that to SIGILL at the F16C convert itself (VEX execution is broken
+  under WHPX here). See
+  [troubleshooting.md](troubleshooting.md#ndk_translation-khasf16c-abort-and-sigill-with-vex-bliss-16).
+- **Expect a slow, software-emulated Bliss 16 run.** Snapshot tags
+  must encode that accel/cpu tuple — see [snapshots.md](snapshots.md).
+- **Never apply the `bliss` enriched default to `bliss16`.** Under
+  TCG the `qemu64,...` string would replace the required `max` model
+  and break restore of every `bliss16-tcg-max-*` snapshot, so the
   `bliss16` profile default stays bare `qemu64` and the explicit
   `--cpu max` form is untouched.
 

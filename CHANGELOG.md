@@ -53,7 +53,17 @@ installer) is planned but undecided; see
 
 - **Display**
   - SDL `--window` display plus headless QMP screendumps and adb
-    `input` taps (Phase 3). VNC is not implemented.
+    `input` taps (Phase 3). Interactive VNC display is not implemented;
+    a loopback VNC/RFB listener supplies screendumps under headless GL
+    (disable with `--vnc-port 0`).
+  - Headless GL devices (`--vga-device` with a GL device, e.g.
+    `virtio-vga-gl`) use `-display egl-headless,gl=on` automatically
+    instead of `-display none`, which would fail to realize; windowed
+    GL keeps `-display sdl,gl=on`.
+  - VNC/RFB screendump fallback when `egl-headless` has no QMP
+    surface: `src/vnc_client.rs` is an RFB 3.8 screendump client and
+    the supervisor starts a loopback `-vnc 127.0.0.1:<port>` listener
+    (default QMP port + 1; `--vnc-port N` forces a port, `0` disables).
   - Window input (2026-12-12): the classic `-display sdl`
     click-to-grab shape with QEMU's default relative PS/2 mouse —
     the first click inside the window grabs the pointer, Ctrl+Alt+G
@@ -88,7 +98,9 @@ installer) is planned but undecided; see
     usage: [user-guide](docs/user-guide.md), troubleshooting.
   - `scripts/parse-anim.py`: SurfaceFlinger `--latency` ring →
     attack-animation frame intervals + FPS; the metric behind the
-    7–13 FPS combat-animation finding.
+    combat-animation finding (attack-animation period-avg 8.83 FPS on
+    r5 vs 7.34 FPS same-session baseline r6; tail-medians 13.10 /
+    11.46).
 
 - **Snapshot flags**
   - `--snapshot-after-boot <tag>` and `--loadvm <tag>`: internal
@@ -164,6 +176,25 @@ installer) is planned but undecided; see
     FPS~, optional hidden console). See
     [docs/diagnostics.md](docs/diagnostics.md).
 
+- **`fgo-test` driving / launch flags**
+  - `--no-drive-taps` (hands-off/user-drive): skip every post-launch
+    supervisor tap (toast dismiss, drive taps, late taps) and the
+    serial diagnostics; the 45 s capture + final classification still
+    run.
+  - `--hold-open`: after classification evidence, keep QEMU open
+    instead of shutting down; touch `<screendump-dir>/STOP` or type
+    `quit` on stdin to stop (then graceful shutdown + verdict).
+  - `--setprop KEY=VALUE` (repeatable): apply late-bound Android props
+    via `adb shell setprop` after boot/bridge-ready, just before
+    launch (supervisor-side, no QEMU arg).
+  - `--launch-unity-extra ARGS`: replace the monkey launch with
+    `am start ... -e unity "ARGS"` (ignored with `--skip-install`,
+    which never relaunches).
+  - `--no-reinstall`: skip only `install-multiple` on a cold/restored
+    boot whose persistent disk already has the splits (`pm path` +
+    package version still verified; Houdini push, bridge wait and
+    monkey launch still run; default off).
+
 - **Phase 5 first-run UX (packaging)**
   - `zero-sail setup` (`src/launcher.rs`): console first-run wizard —
     prerequisite checks (QEMU via `locate_qemu`, adb via
@@ -218,6 +249,11 @@ installer) is planned but undecided; see
   minimal-CPU ±AVX, `tb-size=2048`, and `--memory 6144` were all
   slower or no better, so the baseline tuple is retained and no
   changed-tuple Phase 2 run/snapshots were triggered.
+- **P8 WHPX `ssd=off` test (2026-12-12):** `-accel whpx,ssd=off` on
+  the Bliss 15 WHPX route gave battle-dwell parity at 30.57 FPS
+  (animation-FPS measurement pending). Disabling WHPX's separate
+  security domain is a research-VM-only tradeoff, never a shipped
+  default.
 - **Helper-script hardening:** `watch-boot.py` now rejects `adb:`-
   prefixed stderr as an adbd answer, validates finite
   `--interval`/`--timeout`, and documents exit codes (130 Ctrl-C,

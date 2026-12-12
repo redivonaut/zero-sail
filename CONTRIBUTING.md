@@ -11,7 +11,7 @@ rules and links there rather than restating them.
 
 ```bash
 cargo test                    # unit tests (accel selection, QEMU args)
-cargo build --release         # release exe (zero-sail.exe, ~5 MB per README)
+cargo build --release         # release exe (zero-sail.exe; size varies with the build)
 cargo run -- probe            # human-readable hardware probe
 cargo run -- probe --json     # machine-readable report
 cargo run -- check-qemu       # locate QEMU + version
@@ -42,8 +42,9 @@ ports — **4444** (QMP), **5555** (adb hostfwd), **7777** (serial socket) —
 or the same data disk (the per-profile `images/*-data.qcow2`). The
 second QEMU will fail to bind and/or the two supervisors will drive each
 other's guest. Stop the first run cleanly, or use distinct ports/disks.
-See [SECURITY.md](SECURITY.md) for why these localhost ports are
-control channels, not just conveniences.
+See [SECURITY.md](SECURITY.md) for why these loopback QMP/serial ports
+and the adb hostfwd (bind is build-dependent) are control channels, not
+just conveniences.
 
 ## Repo layout
 
@@ -52,8 +53,10 @@ control channels, not just conveniences.
 | `src/main.rs` | CLI: subcommands, flag parsing, per-subcommand `QemuConfig` defaults, `--guest` profiles. |
 | `src/probe.rs` | Phase 0 hardware/OS probe and the unit-tested `recommend_accel()`. |
 | `src/supervisor.rs` | QEMU location/args, QMP client, serial socket, adb driving, `boot-linux`/`boot-android`/`fgo-test` flows, data-disk formatter, snapshots, in-harness diagnostics. |
+| `src/launcher.rs` | `setup` wizard (prereqs, guest prep, FGO splits) and `checkpoint save/list/restore` commands. |
+| `src/vnc_client.rs` | VNC/RFB screendump client (headless-GL captures when QMP `screendump` has no surface). |
 | `tools/pcdump/` | Separate small Rust crate: SEIZE-based PC/stack sampler that runs *in the guest*. Not part of the main binary. |
-| `scripts/prepare-*.py` | Host-side prep only (manual, before a boot): download/verify/extract guest images and in-guest tools into `images/`. Not invoked by `zero-sail.exe`. |
+| `scripts/prepare-*.py` | Host-side prep only (manual, before a boot): download/verify/extract guest images and in-guest tools into `images/`. Not invoked by the supervisor; `zero-sail setup` offers to run them via Python. |
 | `images/` | All generated/downloaded/user-supplied runtime files (gitignored, below). |
 | `target/` | Cargo build output (gitignored). |
 
@@ -63,7 +66,7 @@ and code-style notes: [docs/development.md](docs/development.md#repo-layout).
 ## `images/` policy — never commit user-supplied files
 
 `.gitignore` excludes `/images/` (plus `*.qcow2`, `*.img`, `*.iso`,
-`*.log`, `target/`). Concretely:
+`userdata*/`, `*.log`, `__pycache__/`, `target/`). Concretely:
 
 - Guest ISOs, extracted kernels/initrds, data disks, the Houdini sfs,
   and all run outputs (serial logs, screendumps, logcat/smaps/PC/strace
@@ -83,11 +86,10 @@ were formerly called tiers; do not reintroduce "Tier" wording in code,
 docs, issues, or commit messages.
 
 Record results exactly as observed, modifiers included (`+` = milestone
-fully completed, `−` = milestone entered but not achieved). No guest has
-reached Rank B (title rendered) or Rank D (login) yet, and Bliss 16
-title/login classification under TCG is still in progress — do not claim
-otherwise without screendump/logcat evidence (see
-[README Phase 4 results](README.md#phase-4-results-so-far)).
+fully completed, `−` = milestone entered but not achieved). Current results
+are in the [README Phase 4 table](README.md#phase-4-results-so-far): Rank B
+and Rank D were reached on Bliss 16 under TCG (2026-12-11), and Rank EX on
+Bliss 15 arm64/WHPX. Do not claim more without screendump/logcat evidence.
 
 ## Keeping the README current (required)
 
@@ -114,7 +116,8 @@ also affects a docs page, update that page in the same change too.
   template in `.github/ISSUE_TEMPLATE/bug_report.md` lists the evidence
   that is useful).
 - Security-relevant changes: read [SECURITY.md](SECURITY.md) first —
-  the QMP/serial/adb localhost control channels are the threat surface.
+  the loopback QMP/serial and adb hostfwd control channels are the threat
+  surface (adb hostfwd bind is build-dependent).
 
 ## See also
 

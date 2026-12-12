@@ -11,20 +11,24 @@ in [troubleshooting.md](troubleshooting.md).
 
 Rank terms below follow the [README rank scale](../README.md#rank-scale-what-done-means-for-research):
 **S** Android boots, **A** FGO launches, **C** asset download
-progresses, **B** title renders, **D** login reached. Bliss 16 under
-TCG reached both Rank B and Rank D on 2026-12-11 (see
+progresses, **B** title renders, **D** login reached, **EX** beyond
+the standard scale (past Rank D, e.g. sustained gameplay). Bliss 16
+under TCG reached both Rank B and Rank D on 2026-12-11 (see
 [README Phase 4](../README.md#phase-4-results-so-far)).
 
 Every step below is also checked interactively by the first-run
 wizard **`zero-sail setup`** (QEMU/adb/HypervisorPlatform prereqs,
 the guest profile's files with an offer to run the prep script, your
 FGO splits, then the exact `fgo-test` command to run; `--guest` /
-`--apk-dir` / `--memory` / `--yes` make it non-interactive for CI).
-After a run, **`zero-sail checkpoint save|list|restore`** wraps the
-disk-file checkpoint convention (`images/checkpoints/<name>.qcow2` +
+`--apk-dir` / `--yes` make it non-interactive for CI (a non-terminal
+stdin does too; `--memory` does not).
+After a run, **`zero-sail checkpoint save|list|restore|delete`** wraps
+the disk-file checkpoint convention (`images/checkpoints/<name>.qcow2` +
 sha256 records — not internal snapshots; `savevm` is
-WHPX-blocked). See the README [Packaging](../README.md#packaging)
-section and [packaging.md §3](packaging.md).
+WHPX-blocked). save/restore need the guest shut down, and
+restore/delete need `--yes` when stdin is not a terminal. See the
+README [Packaging](../README.md#packaging) section and
+[packaging.md §3](packaging.md).
 
 ## 1. Install prerequisites
 
@@ -145,6 +149,10 @@ Pick the directory that matches your guest's bridge (see
 [guests.md ARM bridges](guests.md#arm-bridges)): armeabi-v7a for
 Android-x86 9 and Bliss 15, arm64-v8a for Bliss 16.
 
+`zero-sail setup` defaults `--apk-dir` to `images/fgo/arm64_v8a` for
+every guest, so Android-x86 9 and Bliss 15 (armeabi-v7a) users must
+pass `--apk-dir images/fgo/armeabi_v7a` to setup.
+
 ## 5. Run `fgo-test`
 
 ```bash
@@ -196,19 +204,26 @@ remains the shipped path.
 **Seamless mouse input — `scripts/mouse-bridge.ps1` (the working
 touch path).** The `--usb-tablet` shape above is experimental and
 unreliable on QEMU 11.1.0 Windows; the input path that actually
-works for FGO is a host-side mouse bridge. Run it alongside a
-windowed guest whose adb is reachable:
+works for FGO is a host-side mouse bridge. Windowed `zero-sail`
+runs (`--window`) auto-spawn it alongside QEMU — it waits for the
+window and guest, so gestures work as soon as the game is up
+(`--no-bridge` suppresses, `--bridge` forces even headless). To
+attach one manually to an already-running VM:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\mouse-bridge.ps1 `
     -TitlePattern qemu -AdbSerial 127.0.0.1:5555
 ```
 
-A `WH_MOUSE_LL` hook swallows mouse button events inside the QEMU
-window — QEMU never grabs, the cursor never warps — passes motion
-through (aim freely), converts client pixels to guest pixels via
-`wm size`, and injects `adb input tap`, a real TouchEvent FGO's
-Unity UI accepts (it ignores mouse-source `BTN_MOUSE`). The bridge
+A `WH_MOUSE_LL` hook swallows mouse button and wheel events inside
+the QEMU window — QEMU never grabs, the cursor never warps — passes
+motion through (aim freely), converts client pixels to guest pixels
+via `wm size` (override-aware), and injects real TouchEvents FGO's
+Unity UI accepts (it ignores mouse-source `BTN_MOUSE`): a quick
+press+release is `adb input tap`, a drag becomes `input swipe`, a
+motionless hold ≥ 400 ms becomes a timed same-point swipe (long
+press), and wheel notches are replayed as vertical touch-fling
+swipes (scroll). The bridge
 also re-creates click-to-focus (a synthetic Alt keypress unlocks
 the Windows foreground lock, then `SetForegroundWindow`; fired only
 for in-window clicks and skipped when the window is already
@@ -291,7 +306,7 @@ their context. Label everything here circa/measured, not a promise:
 |---|---|---|
 | TCG cold boot to `sys.boot_completed=1` | ~3 min (adbd first answered at 2m10s; `boot_completed=1` by ≤3m14s) | Bliss 16 TCG cold boot, 2026-12-11 measurements |
 | Snapshot restore to `boot_completed=1` | 26 s (`waited 26s`) | Bliss 16 TCG restore vs ~3 min cold; same accel/cpu/smp/memory required — see [snapshots.md](snapshots.md#measured-numbers-bliss-16-tcg) |
-| TCG in-game download | roughly 2–5%/min | Measured on the Bliss 16 TCG run, 2026-12-11 — circa only, not a promise |
+| TCG in-game download | roughly 2–5%/min (circa estimate); ~1.8%/min measured on a resumed segment (77.4% → 100% in ~13 min) | Bliss 16 TCG run, 2026-12-11 — the ~1.8%/min figure is a resumed segment, not a cold 0–100% run; neither is a promise ([optimization.md](optimization.md#baseline-tuple-and-measured-numbers)) |
 | WHPX runs | native-speed (hardware virtualization) | No minute counts recorded in README/docs; none are claimed here |
 
 Snapshot restore reverts the disk to the snapshot point, so a
@@ -335,9 +350,13 @@ If you want a post-download checkpoint, `--snapshot-before-shutdown`
 captures one at the end of a run. The host-side disk-file checkpoint
 convention (`images/checkpoints/<name>.qcow2` + sha256 + metadata
 record, the layout the 2026-12-11 checkpoints established) is
-wrapped by `zero-sail checkpoint save|list|restore` — see
+wrapped by `zero-sail checkpoint save|list|restore|delete` — see
 [snapshots.md](snapshots.md) and the README
-[Packaging](../README.md#packaging) section.
+[Packaging](../README.md#packaging) section. Shut the guest down
+first: save/restore check the disk's write lock and refuse it while a
+running guest holds it. restore/delete confirm interactively and need
+`--yes` when stdin is not a terminal. restore keeps a `.bak` of the
+current disk; a later restore overwrites that `.bak`.
 
 ## See also
 

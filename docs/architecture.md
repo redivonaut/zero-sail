@@ -3,17 +3,19 @@
 Zero Sail is a Rust supervisor/launcher: `src/main.rs` parses the CLI and
 builds a `QemuConfig`, and `src/supervisor.rs` locates QEMU/`adb`, spawns
 QEMU, and drives the guest over QMP, a serial socket, and adb.
-`src/probe.rs` only supplies the default accelerator recommendation.
+In the run path, `src/probe.rs` supplies the default accelerator
+recommendation; separately, `probe` is its own subcommand reporting
+OS/arch, CPU, memory and disks.
 Research results themselves live in the [README](../README.md) — see
 [Phase 4 results](../README.md#phase-4-results-so-far); this page describes
 how the code runs, not what any guest achieved.
 
 ```text
 CLI (src/main.rs)
-  -> probe::run().recommended_accel     (default --accel, overridable)
+  -> probe::recommended_accel_only()   (default --accel, overridable)
   -> QemuConfig { .. } + parse_config_args()
   -> supervisor::AndroidSession / run_*()
-       -> spawn_qemu()        QEMU process, stdout/stderr inherited
+       -> spawn_qemu()        QEMU process (stdio inherited, or piped+forwarded on Windows)
        -> QmpClient           QMP over TCP 127.0.0.1:4444 (screendump, savevm, quit)
        -> SerialLink          guest console over TCP socket (default 7777)
        -> adb (-s 127.0.0.1:<adb-port>)   shell, install, logcat, push/pull
@@ -52,10 +54,14 @@ Every run subcommand defaults `accel` to this recommendation and lets
 
 ## QEMU command line (`QemuConfig::build_args`)
 
-`build_args()` assembles: `-accel`, `-m`, `-smp`, `-display none|sdl`
-(`--window` flips headless off), and QMP at
-`tcp:127.0.0.1:4444,server=on,wait=off` (port from `qmp_port`, default
-4444). Optional pieces, keyed off `QemuConfig` fields:
+`build_args()` assembles: `-accel`, `-m`, `-smp`, the display shape, and
+QMP at `tcp:127.0.0.1:4444,server=on,wait=off` (port from `qmp_port`,
+default 4444). The display is `-display sdl` with `--window`, otherwise
+`-display none` — or `-display egl-headless,gl=on` when headless and a
+GL-capable `--vga-device` is set (a GL device cannot realize under
+`-display none`); headless GL also starts `-vnc 127.0.0.1:<qmp+1>`
+(`--vnc-port`, `0` disables) for screendumps. Optional pieces, keyed off
+`QemuConfig` fields:
 
 - Boot: `-kernel` / `-initrd` / `-append`; `-no-reboot` where set.
 - Serial: a socket chardev (`socket,id=ser0,host=127.0.0.1,port=<p>,server=on,wait=off`
@@ -131,8 +137,9 @@ Three channels, all in `supervisor.rs`:
    superblock where the formatter puts it, the one-shot formatter runs
    (below); an already-formatted disk is reused untouched.
 5. QEMU spawns; serial link connects; the session polls
-   `adb shell getprop sys.boot_completed` (first attempt ~15 s, then
-   every 10 s) while pumping serial, until `=1`, QEMU exit, or timeout.
+   `adb shell getprop sys.boot_completed` (first attempt at +5 s, then
+   every 5 s until adbd answers, then every 2 s) while pumping serial,
+   until `=1`, QEMU exit, or timeout.
 6. On success: optional `--snapshot-after-boot` (after a 20 s settle),
    a QMP screendump (default `images/android-boot.png`), a `/data`
    mount check, optional `--snapshot-before-shutdown`, then shutdown.
@@ -155,6 +162,11 @@ signatures (not launched / blocked-at-init / blocked-at-render /
 launched), optionally takes the before-shutdown snapshot, and shuts
 down. On Android-x86 only, the serial-gated diagnostics (PC sampler,
 stall snapshot, network strace) also run between launch and driving.
+`--hold-open` parks the session instead of shutting down (stop via a
+`STOP` file, stdin `quit`, or QMP), a game-presence tracker ends the
+drive/late phases early if the game main pid disappears, and
+`--no-drive-taps` / `--setprop` / `--launch-unity-extra` alter driving
+and launch as documented in the CLI help.
 Full evidence and outcomes: [README Phase 4](../README.md#phase-4-results-so-far).
 
 ```mermaid
@@ -170,7 +182,7 @@ flowchart TD
     G -- "no" --> I["Reuse the disk without formatting<br/>already formatted, no DATA= append, or a read failure"]
     H --> J["spawn_qemu with QemuConfig::build_args<br/>-accel, -m and -smp, plus -cpu and -M when set<br/>-drive with format=qcow2, -loadvm only when set"]
     I --> J
-    J --> K["AndroidSession::wait_boot_completed<br/>pump serial and poll adb getprop sys.boot_completed<br/>first attempt about 15 s after start, then every 10 s"]
+    J --> K["AndroidSession::wait_boot_completed<br/>pump serial and poll adb getprop sys.boot_completed<br/>first attempt at +5 s, 5 s cadence until adbd answers, then 2 s"]
     K --> L{"Root serial prompt seen?"}
     L -- "yes, Android-x86 only" --> M["Type the SERIAL_DIAG_COMMANDS batch<br/>rename the NIC to eth0, static 10.0.2.15, DNS, adbd on TCP 5555"]
     L -- "no" --> N["Skip the serial diag batch"]
@@ -187,7 +199,7 @@ flowchart TD
     V --> W{"Skip-install set?"}
     W -- "no" --> X["push_houdini_if_present and guest-audio checks<br/>adb install-multiple -r with one reconnect retry<br/>pm path verify, native-bridge poll, logcat clear, immersive seed"]
     X --> Y["Unlock keyguard again, then launch via monkey"]
-    W -- "yes, resume restored snapshot" --> Z["Skip install, Houdini push, logcat clear and monkey launch<br/>pm path still verifies the package is present<br/>shepherd the restored running app instead"]
+    W -- "yes, resume restored snapshot" --> Z["Skip install, Houdini push, after-boot snapshot and monkey launch<br/>restored logcat is preserved to a file then cleared<br/>pm path still verifies the package is present<br/>shepherd the restored running app instead"]
     Y --> AA["Timed screendumps and smaps capture<br/>serial-gated diagnostics on Android-x86 only"]
     Z --> AA
     AA --> AB["Drive taps, then late observation rounds<br/>screendumps and smaps during driving and late rounds"]
@@ -199,6 +211,25 @@ flowchart TD
 The flow above follows `AndroidSession::spawn` and `wait_boot_completed` in
 `supervisor.rs`: serial diagnostics run only when the guest root prompt
 appears, and the `fgo-test` branch alone drives taps and late rounds after launch.
+
+## First-run UX and checkpoints (`src/launcher.rs`)
+
+`setup` (prerequisite checks, guest-prep offer, FGO splits check, next
+command) and `checkpoint save|list|restore|delete` live in `launcher.rs`,
+dispatched from `main.rs`. Checkpoints are host-side copies of the
+profile data disk under `images/checkpoints/` with a sha256 record and a
+metadata text file — disk files, not internal snapshots (`savevm` is
+blocked on the WHPX path). `list` re-verifies, `restore` keeps a `.bak`
+of the current disk and re-checks. See [packaging.md](packaging.md) and
+[user-guide.md](user-guide.md).
+
+## Screendumps under headless GL (`src/vnc_client.rs`)
+
+When a GL scanout has no QMP surface (`no surface`), the supervisor
+captures through the loopback VNC/RFB listener it started with
+`-vnc 127.0.0.1:<qmp+1>`; `vnc_client.rs` is the RFB 3.8 client that
+requests a raw framebuffer update. `--vnc-port` forces the port and `0`
+disables it; the QMP screendump remains the fallback path.
 
 ## Persistent `DATA=` disk and the formatter
 
@@ -225,12 +256,12 @@ boot powers off after the MBR write.
 
 Internal qcow2 `savevm` snapshots on the data disk, captured via the
 HMP-over-QMP path and restored with `-loadvm`. Mechanics, the
-tag-tuple rule, and the measured numbers are in
+tag-tuple naming convention, and the measured numbers are in
 [snapshots.md](snapshots.md).
 
 ```mermaid
 flowchart TD
-    A["Capture run: cold boot<br/>encode accel, cpu, smp, memory and machine in the tag"] --> B["sys.boot_completed equals 1<br/>with the 20 s settle before capture"]
+    A["Capture run: cold boot<br/>encode accel, cpu, smp, memory and machine in the tag<br/>(naming convention; the harness checks only that the tag exists)"] --> B["sys.boot_completed equals 1<br/>with the 20 s settle before capture"]
     B --> C{"Snapshot-after-boot set?"}
     C -- "yes" --> D["savevm the tag via HMP over QMP<br/>RAM, device and disk state on the data qcow2"]
     C -- "no" --> E["Continue without an after-boot snapshot"]
@@ -240,7 +271,7 @@ flowchart TD
     G -- "yes" --> H["savevm the tag just before shutdown<br/>end-of-run checkpoint with no settle wait"]
     G -- "no" --> I["Shutdown ladder"]
     H --> I
-    I --> J["Later restore run<br/>same accel, cpu, smp, memory and machine tuple required"]
+    I --> J["Later restore run<br/>same accel, cpu, smp, memory and machine tuple required<br/>(a QEMU requirement; the harness does not check it)"]
     J --> K{"Tag listed by qemu-img snapshot -l?"}
     K -- "no" --> L["Fail fast in AndroidSession::spawn<br/>before any QEMU spawn"]
     K -- "yes" --> M["QEMU -loadvm restores the tag<br/>RAM and disk revert to the snapshot point"]
@@ -265,4 +296,6 @@ guest kernels/initrds/ISOs and the per-guest `*-data.qcow2` disks,
 `images/fgo/`, and `fgo-test` evidence under `images/fgo-test/`
 (screendump PNGs, `fgo-logcat.txt`, `fgo-smaps-<label>.txt` /
 `fgo-maps-<label>.txt`, `fgo-pc.txt`, `fgo-stall-snapshot*.txt`,
-`fgo-strace.txt`, `tombstone_00.txt`).
+`fgo-strace.txt`, `tombstone_00.txt`), plus disk-file checkpoints under
+`images/checkpoints/` (`<name>.qcow2` + `.sha256` + `.txt` metadata,
+written by `checkpoint save`).

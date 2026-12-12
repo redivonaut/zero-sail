@@ -4,8 +4,8 @@ Decision-ready analysis for packaging the release build. The user
 decides; recommendations are marked **(recommended)**. **Status
 2026-12-12:** the first-run UX half is implemented — `zero-sail
 setup` (the §3 wizard proposal, console form) and `zero-sail
-checkpoint save/list/restore` (the disk-file checkpoint convention)
-shipped in `src/launcher.rs`; see the
+checkpoint save/list/restore/delete` (the disk-file checkpoint
+convention) shipped in `src/launcher.rs`; see the
 [README Packaging section](../README.md#packaging). The
 release-packaging analysis below (zip layout, release checklist,
 open decisions) is still not implemented, and the release-process-TBD
@@ -144,7 +144,7 @@ zero-sail-<version>-windows-x86_64.zip   (<version> = release tag, TBD by user)
    ├─ CHANGELOG.md
    ├─ docs/            (user-guide, guests, snapshots, troubleshooting,
    │                    faq, development, diagnostics, architecture,
-   │                    compatibility, packaging — text only)
+   │                    compatibility, optimization, packaging — text only)
    ├─ scripts/         (prepare-linux-smoke.py, prepare-android.py,
    │                    prepare-bliss.py, prepare-strace-guest.py)
    └─ images/
@@ -193,8 +193,9 @@ the elevated check/enable commands and the user-guide pointer),
 profile-aware guest-file checks with an offer to run the prep script
 via python (streamed), the FGO splits check with `.xapk` extraction
 guidance, and the exact next `fgo-test` command. Every step is
-non-interactive via `--guest`/`--apk-dir`/`--memory`/`--yes` (CI).
-`zero-sail checkpoint save|list|restore` additionally wraps the
+non-interactive via `--guest`/`--apk-dir`/`--yes` (or a non-terminal
+stdin) for CI; `--memory` does not suppress prompts.
+`zero-sail checkpoint save|list|restore|delete` additionally wraps the
 disk-file checkpoint convention (docs/snapshots.md) — not part of
 this proposal. Still open from this section: the step-1
 working-folder-writability preflight, a standalone `check-adb`
@@ -233,10 +234,10 @@ Current failures are raw errors, and ordering can mislead:
   point of a WHPX failure ([user-guide](user-guide.md#hypervisorplatform-windows-whpx)).
 
 **Minimal console proposal (no GUI framework now; print-and-exit v1
-(recommended), automation later):** a preflight sequence — e.g. a
-future `zero-sail check-prereqs` or messages at the start of
-`boot-android`/`fgo-test` — in this order, each step stopping with the
-exact command to run, then rerunning:
+(recommended), automation later):** a preflight sequence in this
+order. As shipped, `zero-sail setup` does not stop per step: it runs
+every check, accumulates the failures, and ends by printing the next
+`fgo-test` command:
 
 1. **Working folder writable / `images/` present:** resolve where
    `images/` will be created (cwd today); if unwritable (e.g. under
@@ -245,10 +246,10 @@ exact command to run, then rerunning:
    options from the user-guide — `winget install -e --id SoftwareFreedomConservancy.QEMU`
    (commonly published id; hedge as the user-guide does) or
    <https://www.qemu.org/download/#windows> + add
-   `C:\Program Files\qemu` to PATH or set `ZERO_SAIL_QEMU` — then stop.
+   `C:\Program Files\qemu` to PATH or set `ZERO_SAIL_QEMU`.
 3. **adb:** locate via `ZERO_SAIL_ADB`/PATH/WinGet dir; if missing,
-   print `winget install --id Google.PlatformTools -e` and stop
-   (instead of booting without a PASS signal).
+   print `winget install --id Google.PlatformTools -e` (rather than
+   booting without a PASS signal).
 4. **HypervisorPlatform (Windows, WHPX only; skip for TCG):** print
    the elevated check, and if disabled the elevated enable command
    from the user-guide, with "this may need a reboot before WHPX
@@ -256,16 +257,15 @@ exact command to run, then rerunning:
 5. **Guest profile files:** for the selected profile, list each
    missing kernel/initrd/ISO with its *profile-correct* prep command
    (`prepare-android.py`, or `prepare-bliss.py` /
-   `prepare-bliss.py --version 16`) and stop. (Optionally later:
+   `prepare-bliss.py --version 16`). (Optionally later:
    offer to run the prep script — needs Python and subprocess
    plumbing the exe does not have today; not v1.)
-6. **FGO splits (`fgo-test` only):** if the apk dir
-   (`images/fgo/armeabi_v7a` default, `arm64_v8a` for Bliss 16) has no
-   splits, print where to extract *your own* splits and stop. Never
-   download splits.
-7. **Go:** print the exact next command (e.g. `zero-sail boot-android
-   --guest bliss`) and what PASS means (**Rank S** =
-   `sys.boot_completed=1`).
+6. **FGO splits:** if the apk dir has no splits, print where to
+   extract *your own* splits. `setup` defaults `--apk-dir` to
+   `images/fgo/arm64_v8a` for every guest; `fgo-test` defaults to
+   `images/fgo/armeabi_v7a`. Never download splits.
+7. **Go:** print the exact next `fgo-test` command and the rank-scale
+   pointer (S boot / A launch / C download / B title / D login).
 
 ## 4. Release checklist (for the first tagged release)
 

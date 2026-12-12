@@ -1,16 +1,17 @@
 # Compatibility
 
-Tested-version facts from the README/docs record, plus the recorded
-reference-host environment. Anything not listed as tested is **untested**
-— do not read silence as support. Results per guest are in the
-[README Phase 4 results](../README.md#phase-4-results-so-far) table;
+Tested-version facts from the README/docs record (guest versions, FGO
+build) and from run artifacts (the §1 host tool versions), plus the
+recorded reference-host environment. Anything not listed as tested is
+**untested** — do not read silence as support. Results per guest are in
+the [README Phase 4 results](../README.md#phase-4-results-so-far) table;
 this page does not restate blockers, it indexes them.
 
 > Versions in §1 are the recorded test-environment versions for the
-> reference host. They are not stated in the README/docs text, so
-> re-verify on your own machine (`cargo run -- check-qemu` for QEMU,
-> `adb --version` for platform-tools) before treating them as a
-> requirement or a guarantee.
+> reference host, taken from tool output (run artifacts) rather than
+> the README/docs text. Re-verify on your own machine
+> (`cargo run -- check-qemu` for QEMU, `adb --version` for
+> platform-tools) before treating them as a requirement or a guarantee.
 
 ## 1. Host / tool versions (reference host)
 
@@ -22,7 +23,7 @@ this page does not restate blockers, it indexes them.
 | Reference host CPU | AMD Ryzen 7 5700X3D | **XSAVE caveat (below)** — results on other CPUs may differ. |
 | Linux accelerator | `kvm` | **Untested** — portable by design (`probe.rs` recommends it), no recorded guest runs. |
 | macOS accelerator | `hvf` | **Untested** — portable by design, no recorded guest runs. |
-| Software emulation | `tcg` | Tested only for the Bliss 16 arm64-v8a bundle (slow; see §3). |
+| Software emulation | `tcg` | TCG guest/game runs are Bliss 16 only (slow; see §3); boot timing is generic. |
 
 ### Host CPU caveat: WHPX + XSAVE (Ryzen 7 5700X3D reference host)
 
@@ -57,20 +58,16 @@ Zero Sail.
 ## 3. Per-guest Rank results
 
 Mirrors the [README Phase 4 table](../README.md#phase-4-results-so-far)
-(FGO 2.141.1). "Furthest reached" is exactly as recorded there. On
-Bliss 16/TCG the 2026-12-11 classification run reached **Rank B**
-(title rendered, touch verified) and **Rank D** (login reached on a
-fresh install: `TopLogin` completed, tutorial flow to `BattleScene`
-setup; Rank EX not assessed). On Bliss 15 (ARM32) the furthest
-recorded point remains Rank C+ (download complete) with Rank B−
-attempted — title loading reached, title never rendered.
+(FGO 2.141.1): "furthest reached" is exactly as recorded there, and the
+table below is the per-guest Rank index. Blocker narratives and evidence
+are in the README and [troubleshooting.md](troubleshooting.md).
 
 | Guest | Bundle | Accelerator | Furthest reached | First blocker | Evidence |
 |---|---|---|---|---|---|
 | Android-x86 9.0-r2 | armeabi-v7a | WHPX | Disclaimer (Rank A) | Post-disclaimer stall | [README: Android-x86 9 stall](../README.md#android-x86-9--post-disclaimer-stall) |
 | BlissOS 15.9.2 (Android 12) | armeabi-v7a | WHPX | Download complete (Rank C+) | Title-load crash: 32-bit VA exhaustion | [README: Bliss 15 ARM32](../README.md#bliss-15--download-completes-title-load-crashes-arm32) |
 | BlissOS 15.9.2 | arm64-v8a | WHPX, enriched default `-cpu` | Battle entered + combat resolved (Rank EX, 2026-12-11 r4) | Bare `qemu64` instant `0xdead0000` (missing SSE4.2-family gate); enriched string required — see [README: Bliss 15](../README.md#bliss-15--download-completes-title-load-crashes-arm32) |
-| BlissOS 16.9.7 (Android 13) | arm64-v8a | WHPX | Installs only | `ndk_translation` F16C check; SIGILL if VEX exposed; 2026-12-11 retest with `-cpu qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+aes,+pclmulqdq,+f16c,+xsave` (XSAVE exposed, no AVX) still fails: `Cannot process signal 4` (SIGILL) at `ConvertF16F32+15`, then SIGABRT in the Unity Job.Worker thread ~3 s after Unity init (logcat backtrace); install succeeded, FGO not launched/foregrounded — legacy-XSAVE-only does not rescue VEX F16C under WHPX on this host; Bliss 16 arm64 remains TCG-only here | [README: Bliss 16 / TCG](../README.md#bliss-16--x86_64-guest-arm64-bundle-needs-tcg-on-this-host) |
+| BlissOS 16.9.7 (Android 13) | arm64-v8a | WHPX | Installs only | `ndk_translation` F16C check; SIGILL if VEX exposed | [README: Bliss 16 / TCG](../README.md#bliss-16--x86_64-guest-arm64-bundle-needs-tcg-on-this-host) |
 | BlissOS 16.9.7 | arm64-v8a | TCG, `-cpu max` | Login reached — tutorial flow to `BattleScene` setup (Rank B title rendered + Rank D login) | TCG load times (~15 min title LOADING; endpoint still TIPS LOADING into battle); WHPX arm64 blocked upstream | [README: Bliss 16 / TCG](../README.md#bliss-16--x86_64-guest-arm64-bundle-needs-tcg-on-this-host) |
 
 Rank scale (S/A/C/B/D/EX, `+`/`−` modifiers): see

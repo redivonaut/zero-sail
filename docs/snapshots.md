@@ -62,28 +62,22 @@ not indicate adbd reachability.
 
 ## Status of `--snapshot-before-shutdown`
 
-`--snapshot-before-shutdown` is implemented and unit-tested, and its
-first full classification-run use is now **done**: it captured
-`bliss16-downloaded-tcg-max-smp4-8192` at the end of the 2026-12-11
-Bliss 16/TCG classification run (7.58 GiB on `bliss16-data.qcow2`, host
-19:12:58, VM_CLOCK 01:23:22). Snapshots now on `bliss16-data.qcow2`:
-`bliss16-tcg-max-smp4-8192` (boot, 5.81 GiB),
-`bliss16-download-tcg-max-smp4-8192` (download 77%, 7.58 GiB, saved
-host 18:18:47), `bliss16-title-tcg-max-smp4-8192` (7.6 GiB, host
-18:50:09, VM_CLOCK 01:03:30), `bliss16-login-tcg-max-smp4-8192`
-(7.58 GiB, host 19:11:28, VM_CLOCK 01:22:20), and the `downloaded`
-tag above. The login snapshot is restore-verified: `boot-android
---loadvm bliss16-login-tcg-max-smp4-8192`
-waited 27 s and its screendump matched the capture-time TIPS LOADING
-frame. `--skip-install` was likewise first fully exercised in that
-run: `fgo-test --skip-install` restored the 77.4% download checkpoint
-and the download resumed to completion (restored connections
-recovered, per-file retry). (The unit test
+`--snapshot-before-shutdown` is implemented and unit-tested; its first
+full classification-run use completed on 2026-12-11 (Bliss 16/TCG),
+capturing `bliss16-downloaded-tcg-max-smp4-8192` (7.58 GiB) at the end
+of the run. The run's `bliss16-login-tcg-max-smp4-8192` snapshot is
+restore-verified (restore waited 27 s; the screendump matched the
+capture-time TIPS LOADING frame), and `--skip-install` was first fully
+exercised there: restoring the 77.4% download checkpoint resumed the
+download to completion. The tag inventory on `bliss16-data.qcow2` and
+the full run narrative are in the
+[README](../README.md#phase-4-results-so-far). (The unit test
 `args_include_loadvm_when_configured` in `supervisor.rs` pins that the
 hook emits no QEMU argument, unlike `--loadvm`.)
 
-**Host-side file-copy checkpoint (2026-12-11, Bliss 15 WHPX).** A
-`post-download-r4c` checkpoint
+**Host-side file-copy checkpoint (2026-12-11, Bliss 15 WHPX).** This
+is the disk-file checkpoint convention, distinct from the `savevm`
+snapshots above. A `post-download-r4c` checkpoint
 (`images/checkpoints/bliss-data-post-download-r4c.qcow2`,
 5,438,046,208 B, sha256 `2BF63487…B9C` matching the source disk,
 `qemu-img check` clean) was created by host-side file copy while the

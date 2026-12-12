@@ -31,10 +31,13 @@ through to `BattleScene` setup, with Rank B (title rendered, touch
 verified) reached earlier in the same run (see
 [README rank scale](../README.md#rank-scale-what-done-means-for-research)
 and [Phase 4 results](../README.md#phase-4-results-so-far)). Rank EX
-was not assessed — the run's endpoint was still TIPS LOADING into
-battle. What is **not** recorded: existing-save transfer (引継ぎ) was
-not tested — this was a fresh install's first login, so there is no
-save-playing claim to make. On Play Integrity: a
+was not assessed on that run — its endpoint was still TIPS LOADING
+into battle. Rank EX was reached on Bliss 15 arm64 under WHPX
+(2026-12-11 r4: tutorial battle entered and combat resolved,
+tutorial only). What is **not** recorded: existing-save transfer
+(引継ぎ) was not tested on either run (the TCG run was a fresh
+install's first login), so there is no save-playing claim to make.
+On Play Integrity: a
 `requestIntegrityToken` ran during the download (guest 17:48:30,
 callback 17:48:36); no integrity rejection dialog was observed and
 `TopLogin` still completed — no token success/failure claim beyond
@@ -64,8 +67,13 @@ screens do not measure gameplay. The measured `gfxinfo` example
 is from loading screens: 5 frames, median 1000 ms frame time. The
 opening disclaimer screen is static (identical frames over
 12 s–45 s), so frame counts there measure how often a static screen
-is submitted, not how gameplay renders. No gameplay FPS number is
-recorded because no guest has reached sustained gameplay.
+is submitted, not how gameplay renders. Gameplay FPS is recorded
+only for Bliss 15 arm64/WHPX, which reached battle gameplay: dwell
+median **30.57 FPS** (32.711 ms), attack animation period-avg
+**8.83 FPS** r5 (113.2 ms) vs **7.34 FPS** same-session baseline r6
+(136.2 ms), tail-medians 13.10 / 11.46. TCG has no gameplay FPS
+number yet; details in
+[README Phase 4 results](../README.md#phase-4-results-so-far).
 
 Why not just use WHPX (the fast path) for Bliss 16? On the tested
 host it is blocked: under WHPX the arm64 bundle aborts in

@@ -2,9 +2,10 @@
 
 Symptom → cause → fix/diagnostic, from README and code evidence only.
 Where a fix is recorded, it is already the harness default; this page
-explains the signature so a recurrence is recognisable. Phase 4
-evidence is not restated — see
-[README Phase 4 results](../README.md#phase-4-results-so-far).
+explains the signature so a recurrence is recognisable. Entries record
+full failure signatures and may quote Phase 4 numbers as evidence;
+[README Phase 4 results](../README.md#phase-4-results-so-far) remains
+the results summary.
 
 ## WHPX crashes with `-cpu host` or `max` (xsave / VP exit)
 
@@ -198,94 +199,101 @@ evidence is not restated — see
   first ARM native load; deterministic on every spawn; no
   `Expected CPU feature` lines. (The run's supervisor "OK: Rank A"
   verdict was a heuristic artifact — foreground was the Application
-  Error dialog; the game crashed.) **Extras variant tested
-  2026-12-11: FAILED, identical crash** (`Found version 6` →
-  tombstone ~90 ms after spawn) — seeding Houdini 9
-  `tcbxa/tcbxs/xstdata` does not fix it; tcbx absence ruled out.
-  **ELF analysis** pinpointed unchecked `dlsym(RTLD_DEFAULT,
-  "__loader_shared_globals")` + `call eax` sites inside libhoudini
-  (symbol absent from A9's linker; 6 sites). **P1 diagnostic** (one
-  site patched `call eax`→`xor eax,eax`): crash **unchanged**
-  (fault 0x0, eip 0x0). **P1-all tested 2026-12-11 evening (all six
-  sites patched): crash UNCHANGED (`eip=0`) — the
-  `__loader_shared_globals` dlsym theory is RULED OUT as the
-  executing null call.** **Shim `libx.so`** (exporting
-  `__loader_shared_globals` → zeroed buffer): v1 (sfs-root
-  placement) failed placement — dlopen `library "libx.so" not
-  found`. v2 (initrd RW-loop/overlay placeholder + post-fs bind)
-  placement VERIFIED (`/system/lib/libx.so` bound, 4,528 B; `Found
-  version 6`; `Initialize ... successfully`) — crash STILL identical
-  (`eip=0`, ~140 ms after `nbitf: getVendorNamespace()`). The globals
-  theory is dead both ways (patched out at all six sites, and
-  supplied by the shim). **Direct-load (DL) tested:** initrd bind of
-  Houdini 12 over `libnb.so` pre-zygote (bind verified, 5,832,600 B)
-  — ART accepted the v6 table (no clean reject), FGO crashed
-  IDENTICALLY (`eip=0`). **Mediation exonerated:** the fault is
-  inside Houdini 12's first-load path regardless of loader. Bliss 12
-  has no libnb (direct-load era); post-boot bind-mounts cannot reach
-  zygote (`CLONE_NEWNS`) — pre-zygote initrd binds are the feasible
-  placement channel for shim/direct variants (now proven live for
-  both). **Analyst trace 2026-12-11 — root cause: ZipArchive
-  `OpenArchiveFd` cluster (Houdini 12 dlsym).** Three init clusters
-  (`0x2b71ec` / `0x2b747c` / `0x2b75b5`) `dlopen("libziparchive.so")`
-  and `dlsym` six **A12-mangled** symbols into globals
-  `0x6fff88…0x6fff9c` (`OpenArchiveFd`, `CloseArchive`, `FindEntry`,
-  `StartIteration`, `Next`, `EndIteration`), then set ready flag
-  `0x6fffa0 = 1` if **any one** resolves. A9 `libziparchive.so`
-  exports only `_Z12EndIterationPv` under its A12 name; the other
-  five are absent (A9 exports the older `PPv`/`Pv`/`RK9ZipString`
-  forms), so ready=1 with `OpenArchiveFd` NULL (`0x6fff88`). The
-  first apk zip open then calls through null, unchecked: site B
-  `0x2b7386` (`call *%eax`, helper `0x2b7300`; best tombstone
-  match, `eax=0`), C `0x2b6c38`, A `0x2b6fca` — same pointer, same
-  bug; which fires first for FGO is UNKNOWN (path-form dependent).
-  **Why P1-all / SHIM / DL were all unchanged:** zip extraction
-  happens *before* guest ELF mapping/registration, so the
-  shared-globals getter is never reached — those negatives are
-  explained, not new mysteries. The same trace also kills the old
-  prime suspects: A9 `libnativeloader` **does** call `+0x38`
-  (`LoadLibraryExt`) on the bridge path and the TCB-init gate
-  **is** set by once-init before guest load — the gate/+0x38
-  theory is dead; the `getVendorNamespace()` NULL return is
-  tolerated on both link paths — the vendor-ns theory is dead.
-  The six shared-globals sites remain a *latent* second bug
-  (predicted fault `0x420`), still behind the new `die()` trigger
-  below. **Fix1 built:** in-place patch of
-  `libhoudini-versym.so` only (241 B) — five symbol strings renamed
-  to A9 names (`EndIteration` already identical), FindEntry ABI
-  conversion at the B/C sites, StartIteration prefix-null pushes
-  in A, C offset loads dispatched to the A9 ZipEntry offset; output
-  `libhoudini-versym-fix1.so` sha256 `03313d99…5703f20f`, sfs
-  `candid-canonical-versym-fix1.sfs` (48,119,808 B, sha256
-  `9e82687f26ed…9aeb832`), extraction-verified (343 files).
-  **Fix1 live-tested 2026-12-11 21:38
-  (`images/fgo-test-transplant10-fix1/`) — crash CHANGED, zip fix
-  proven:** `Initialize … successfully` 21:38:21.836 →
-  `nbitf: getVendorNamespace()` 21:38:21.862 → five
-  `Expected CPU feature … is not supported` lines 21:38:21.914 →
-  `Fatal signal 11 (SIGSEGV), code 2 (SEGV_ACCERR), fault addr
-  0xdead0000 in tid 4959` (main thread) 21:38:22.237, `#00 pc
-  0026671a /system/lib/libhoudini.so` — ~400 ms after Initialize,
-  and a later stage than the pre-fix1 `eip=0` death. `0x26671a`
-  is the deliberate poison write inside Houdini's universal fatal
-  routine `die()` at `0x2666b0`
-  (`mov byte ptr [0xdead0000],0x61`): some checked operation
-  failed upstream in first-guest-load and Houdini entered its
-  fatal routine — the tombstone names the messenger, not the
-  failing check; no `Fatal error (ID:…)` line appears in the
-  fix1 logcat. **Next is the fix2 identified-caller patch:**
-  name the caller from the existing tombstone stack (return word
-  at `[esp+0x2c]`), then apply that one targeted bail. Built
-  temp-only and extraction-verified but **NOT live-tested:**
-  `fix2diag` (1-byte die-entry return at `0x2666b0`, diagnostic:
-  segv→hang at the fatal caller; sfs sha256
-  `97e5f96e980481cc4b5c632f95151efeeef04eb901d570c318b01ce1afc99099`)
-  and `fix2` globals combo (fix1 + P1-all + 20 deref defaults;
-  sfs sha256
-  `ddb4e51c92ec1a9858a8f6e6375d9305a2880e62008e2f871fd61a02dad6f835`),
-  staged for the following stage — predicted unchanged on the
-  current signature, since the trigger fires before any globals
-  consumer is reached.
+  Error dialog; the game crashed.)
+  - **Extras variant tested 2026-12-11: FAILED, identical crash**
+    (`Found version 6` → tombstone ~90 ms after spawn) — seeding
+    Houdini 9 `tcbxa/tcbxs/xstdata` does not fix it; tcbx absence
+    ruled out.
+  - **ELF analysis** pinpointed unchecked `dlsym(RTLD_DEFAULT,
+    "__loader_shared_globals")` + `call eax` sites inside libhoudini
+    (symbol absent from A9's linker; 6 sites).
+  - **P1 diagnostic** (one site patched `call eax`→`xor eax,eax`):
+    crash **unchanged** (fault 0x0, eip 0x0).
+  - **P1-all tested 2026-12-11 evening (all six sites patched): crash
+    UNCHANGED (`eip=0`) — the `__loader_shared_globals` dlsym theory
+    is RULED OUT as the executing null call.**
+  - **Shim `libx.so`** (exporting `__loader_shared_globals` → zeroed
+    buffer): v1 (sfs-root placement) failed placement — dlopen
+    `library "libx.so" not found`. v2 (initrd RW-loop/overlay
+    placeholder + post-fs bind) placement VERIFIED
+    (`/system/lib/libx.so` bound, 4,528 B; `Found version 6`;
+    `Initialize ... successfully`) — crash STILL identical (`eip=0`,
+    ~140 ms after `nbitf: getVendorNamespace()`). The globals theory
+    is dead both ways (patched out at all six sites, and supplied by
+    the shim).
+  - **Direct-load (DL) tested:** initrd bind of Houdini 12 over
+    `libnb.so` pre-zygote (bind verified, 5,832,600 B) — ART accepted
+    the v6 table (no clean reject), FGO crashed IDENTICALLY (`eip=0`).
+    **Mediation exonerated:** the fault is inside Houdini 12's
+    first-load path regardless of loader. Bliss 12 has no libnb
+    (direct-load era); post-boot bind-mounts cannot reach zygote
+    (`CLONE_NEWNS`) — pre-zygote initrd binds are the feasible
+    placement channel for shim/direct variants (now proven live for
+    both).
+  - **Analyst trace 2026-12-11 — root cause: ZipArchive
+    `OpenArchiveFd` cluster (Houdini 12 dlsym).** Three init clusters
+    (`0x2b71ec` / `0x2b747c` / `0x2b75b5`) `dlopen("libziparchive.so")`
+    and `dlsym` six **A12-mangled** symbols into globals
+    `0x6fff88…0x6fff9c` (`OpenArchiveFd`, `CloseArchive`, `FindEntry`,
+    `StartIteration`, `Next`, `EndIteration`), then set ready flag
+    `0x6fffa0 = 1` if **any one** resolves. A9 `libziparchive.so`
+    exports only `_Z12EndIterationPv` under its A12 name; the other
+    five are absent (A9 exports the older `PPv`/`Pv`/`RK9ZipString`
+    forms), so ready=1 with `OpenArchiveFd` NULL (`0x6fff88`). The
+    first apk zip open then calls through null, unchecked: site B
+    `0x2b7386` (`call *%eax`, helper `0x2b7300`; best tombstone
+    match, `eax=0`), C `0x2b6c38`, A `0x2b6fca` — same pointer, same
+    bug; which fires first for FGO is UNKNOWN (path-form dependent).
+    - **Why P1-all / SHIM / DL were all unchanged:** zip extraction
+      happens *before* guest ELF mapping/registration, so the
+      shared-globals getter is never reached — those negatives are
+      explained, not new mysteries.
+    - The same trace also kills the old prime suspects: A9
+      `libnativeloader` **does** call `+0x38` (`LoadLibraryExt`) on
+      the bridge path and the TCB-init gate **is** set by once-init
+      before guest load — the gate/+0x38 theory is dead; the
+      `getVendorNamespace()` NULL return is tolerated on both link
+      paths — the vendor-ns theory is dead.
+    - The six shared-globals sites remain a *latent* second bug
+      (predicted fault `0x420`), still behind the new `die()` trigger
+      below.
+  - **Fix1 built:** in-place patch of `libhoudini-versym.so` only
+    (241 B) — five symbol strings renamed to A9 names (`EndIteration`
+    already identical), FindEntry ABI conversion at the B/C sites,
+    StartIteration prefix-null pushes in A, C offset loads dispatched
+    to the A9 ZipEntry offset; output `libhoudini-versym-fix1.so`
+    sha256 `03313d99…5703f20f`, sfs `candid-canonical-versym-fix1.sfs`
+    (48,119,808 B, sha256 `9e82687f26ed…9aeb832`), extraction-verified
+    (343 files).
+  - **Fix1 live-tested 2026-12-11 21:38
+    (`images/fgo-test-transplant10-fix1/`) — crash CHANGED, zip fix
+    proven:** `Initialize … successfully` 21:38:21.836 →
+    `nbitf: getVendorNamespace()` 21:38:21.862 → five
+    `Expected CPU feature … is not supported` lines 21:38:21.914 →
+    `Fatal signal 11 (SIGSEGV), code 2 (SEGV_ACCERR), fault addr
+    0xdead0000 in tid 4959` (main thread) 21:38:22.237, `#00 pc
+    0026671a /system/lib/libhoudini.so` — ~400 ms after Initialize,
+    and a later stage than the pre-fix1 `eip=0` death. `0x26671a` is
+    the deliberate poison write inside Houdini's universal fatal
+    routine `die()` at `0x2666b0`
+    (`mov byte ptr [0xdead0000],0x61`): some checked operation failed
+    upstream in first-guest-load and Houdini entered its fatal routine
+    — the
+    tombstone names the messenger, not the failing check; no `Fatal
+    error (ID:…)` line appears in the fix1 logcat.
+  - **Next is the fix2 identified-caller patch:** name the caller from
+    the existing tombstone stack (return word at `[esp+0x2c]`), then
+    apply that one targeted bail. Built temp-only and
+    extraction-verified but **NOT live-tested:** `fix2diag` (1-byte
+    die-entry return at `0x2666b0`, diagnostic: segv→hang at the fatal
+    caller; sfs sha256
+    `97e5f96e980481cc4b5c632f95151efeeef04eb901d570c318b01ce1afc99099`)
+    and `fix2` globals combo (fix1 + P1-all + 20 deref defaults; sfs
+    sha256
+    `ddb4e51c92ec1a9858a8f6e6375d9305a2880e62008e2f871fd61a02dad6f835`),
+    staged for the following stage — predicted unchanged on the
+    current signature, since the trigger fires before any globals
+    consumer is reached.
 - **See also:** README Android-x86 post-disclaimer stall (Transplant 2).
 
 ## Clicks in the SDL window do not reach the guest
@@ -343,38 +351,31 @@ right coordinates at all.
 
 ## Diagnostic tooling pointers
 
-Recorded in README's [Diagnostics tooling](../README.md#diagnostics-tooling);
-pointers only, without re-explaining results:
+Tooling notes live in README's [Diagnostics tooling](../README.md#diagnostics-tooling)
+and [diagnostics.md](diagnostics.md); this list keeps the gating
+summary and the details not restated there:
 
-- **Guest strace prep:** `scripts/prepare-strace-guest.py` fetches
-  Alpine strace/eu-stack + libs into `images/strace-guest/` (its
-  docstring also gives the `tools/pcdump` build/copy commands).
-  `fgo-test` runs a 30 s network strace when those tools are present
-  and the serial shell answered (see gating below).
-- **`tools/pcdump` SEIZE sampler:** samples RIP/SP/BP + stack via
-  ptrace SEIZE/INTERRUPT/GETREGS (`pcdump <pid> [samples] [delay_ms]`),
-  because SIGQUIT dumps crash under Houdini and per-TID `eu-stack`
-  attach is EPERM in the guest shell domain (header of
-  `tools/pcdump/src/main.rs`). `fgo-test` pulls its samples to
+- **Guest strace prep:** `scripts/prepare-strace-guest.py` fetches the
+  in-guest strace/eu-stack tools into `images/strace-guest/`;
+  `fgo-test` runs a 30 s network strace when they are present and the
+  serial shell answered.
+- **`tools/pcdump` SEIZE sampler:** `pcdump <pid> [samples] [delay_ms]`
+  samples RIP/SP/BP + stack via ptrace; `fgo-test` pulls its samples to
   `images/fgo-test/fgo-pc.txt`.
-- **smaps captures:** `fgo-test` automatically captures root `/proc`
-  snapshots — `fgo-smaps-<label>.txt` (status VmSize/VmRSS lines +
-  `smaps_rollup`) and `fgo-maps-<label>.txt` — at 45 s, each drive
-  tap, and late rounds (needs adb root or a permissive guest).
-- **Window input probe:** `scripts/input-probe.ps1` (PowerShell
-  5.1) finds the QEMU window by title prefix (case-insensitive
-  `StartsWith`), restores/focuses it, positions the cursor with
-  `SetCursorPos` (raw screen coordinates — exact on every monitor;
-  the old SendInput ABSOLUTE normalization mapped to the primary
-  monitor on multi-monitor hosts, landing clicks at the wrong screen
-  position, and was removed 2026-12-12), synthesizes
-  `click`/`drag`/`key` actions at fractional client coordinates
-  (`px:` prefix for client pixels), and captures before/after
-  client-area screenshots with pixel-diff percentages (`-ListWindows`
-  lists candidate windows; `-NoScreenshots` skips capture). See
+- **smaps captures:** `fgo-test` records `fgo-smaps-<label>.txt` /
+  `fgo-maps-<label>.txt` at 45 s, each drive tap, and late rounds
+  (needs adb root or a permissive guest).
+- **Window input probe:** `scripts/input-probe.ps1` (PowerShell 5.1)
+  finds and focuses the QEMU window, synthesizes `click`/`drag`/`key`
+  at fractional client coordinates (`px:` for client pixels), and
+  reports before/after pixel diffs. It positions the cursor with
+  `SetCursorPos` (raw screen coordinates) because the old SendInput
+  ABSOLUTE normalization mapped to the primary monitor on
+  multi-monitor hosts, landing clicks at the wrong screen position
+  (removed 2026-12-12). See
   [clicks do not reach the guest](#clicks-in-the-sdl-window-do-not-reach-the-guest).
-- **Serial gating:** the strace/PC/stall-snapshot diagnostics run
-  only when the serial console shell answered (`serial_diag_sent`),
-  which README notes exists only on Android-x86 9 — Bliss has no
-  console shell, while the core install/launch/drive flow works on
-  all guests. `--rounds N` shortens the late-observation phase.
+- **Serial gating:** strace/PC/stall-snapshot diagnostics run only when
+  the serial console shell answered (`serial_diag_sent`), i.e. only on
+  Android-x86 9; Bliss has no console shell, while the core
+  install/launch/drive flow works on all guests. `--rounds N` shortens
+  the late-observation phase.
