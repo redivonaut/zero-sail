@@ -390,6 +390,19 @@ not pixels drawn into the guest framebuffer. Add `--hide-console`
 (Windows) to hide the process console window, or launch with
 `pythonw` instead of `python`.
 
+### Title-screen FPS method: SF `--latency` + thread census (2026-12-11)
+
+Measure on an **animated** screen (title art, not LOADING/disclaimer), untouched; use a ≥60 s hold for a sustained claim.
+
+- **BLAST layer name:** list layers and query the game's `SurfaceView[com.aniplex.fategrandorder/…](BLAST)#0` layer via `dumpsys SurfaceFlinger --latency '<BLAST layer>'` — the similarly named `ActivityRecordInputSink …` layer returns all-zero rows and measures nothing.
+- **Ring-buffer caveat:** `--latency` keeps only the last 127 presented frames (~4 s at 30 fps), so its median present interval is a final-window number, not a 60 s sustained FPS. Discard zero timestamps, the first interval, and intervals >1000 ms (scene-cut/stale-ring mixing); corroborate sustained claims with a `--timestats` window over the hold, or word the claim as the final-window median.
+- **Supervisor taps straddle title:** drive/late taps fire on timers during a hold; a tap landing mid-measurement makes the window scene-mixed — discard and rerun, unless A/B screencaps prove title throughout.
+- **Thread census:** sample per-thread `comm`+`stat` ~20 s apart and delta utime+stime (fields 14/15, after the last `)`):
+
+    pid=$(pidof com.aniplex.fategrandorder); for d in /proc/$pid/task/*; do echo "== $(basename $d) $(cat $d/comm)"; cat $d/stat; done
+
+  Write braced `${12}`-style field forms in the guest shell, never bare `$12` (`$12` expands as `${1}2`); divide tick deltas by `USER_HZ` (probe `getconf CLK_TCK`, else state the assumed 100) and elapsed seconds for cores/thread.
+
 ### What to expect
 
 Set expectations from the stack, not from the number: Bliss 16's

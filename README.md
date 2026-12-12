@@ -15,7 +15,8 @@ Not a finished product; see the rank scale below.
   FGO **launches (Rank A)**. On Bliss 15 (ARM32) the 1.37 GB download
   completes — **Rank C+** — then the game crashes loading the title screen
   (Rank B− attempted: title loading reached, title never rendered).
-- **Classification update (2026-12-11):** on Bliss 16 (arm64) under TCG
+- **Classification update (2026-12-11):** on Bliss 16 (x86_64
+  guest, arm64-v8a bundle via `libndk_translation`) under TCG
   (software emulation, slow), FGO reached **Rank B** (title rendered,
   touch verified) and **Rank D** (login reached on a fresh install:
   `TopLogin` completed, tutorial flow entered through to
@@ -46,7 +47,8 @@ Not a finished product; see the rank scale below.
 - [x] **Phase 2a — tiny Linux boot** (`boot-linux`; `scripts/prepare-linux-smoke.py`): PASS = sentinel marker in serial log.
 - [x] **Phase 2b — Android boot** (`boot-android`; `scripts/prepare-android.py`): Android-x86 9.0-r2 reaches `sys.boot_completed=1` over adb — **Rank S**.
       Key findings: `-cpu` must stay `qemu64` (`host`/`max` trip WHPX XSAVE bug); NIC/policy-routing workaround: serial-console socket + static 10.0.2.15 + adbd on TCP 5555.
-- [x] **Phase 3 — display + input**: SDL `--window` plus headless QMP screendumps/adb `input`; VNC not implemented.
+- [x] **Phase 3 — display + input**: SDL `--window` plus headless QMP screendumps/adb `input`; headless GL devices use `-display egl-headless,gl=on` automatically (`97cc990`), with an automatic loopback VNC/RFB screendump fallback when QMP returns `no surface` (`5269df8`, `--vnc-port`, automatic QMP port +1) — interactive VNC display remains not implemented.
+- Supervisor hardening (2026-12-11): phase-aware early-exit when the game main pid disappears after first foreground (`001b395`), and a host RAM guardrail — warn-only by default, `--ram-guard-gb N` refuses spawn below guest + N GiB available (`4835b42`).
 - [x] **Phase 2c — persistent `/data`** (`DATA=/dev/sda1`): one-shot Alpine formatter guest creates MBR + ext4 on first use;
       later boots reuse the disk untouched, so apps/settings/downloads persist.
 - [ ] **Phase 4 — FGO investigation** (`fgo-test`): install the user-supplied
@@ -73,7 +75,7 @@ dialog (1.37 GB) → title → login/tutorial.
 |---|---|---|---|---|
 | Android-x86 9.0-r2 | armeabi-v7a | WHPX | Disclaimer (Rank A) | Post-disclaimer stall, see below |
 | Bliss 15.9.2 (Android 12) | armeabi-v7a | WHPX | Download complete (Rank C+) | Title-load crash: 32-bit VA exhaustion |
-| Bliss 15.9.2 | arm64-v8a | WHPX | Installs only | Instant SIGSEGV `0xdead0000` in UnityMain |
+| Bliss 15.9.2 | arm64-v8a | WHPX, enriched `-cpu` (see Bliss 15 below) | Title reached (Rank B) | Bare `qemu64` dies instantly (`0xdead0000`); login/Terminal/battle TODO |
 | Bliss 16.9.7 (Android 13) | arm64-v8a | WHPX | Installs only | `ndk_translation` F16C check; SIGILL if VEX exposed |
 | Bliss 16.9.7 | arm64-v8a | TCG, `-cpu max` | Login reached — tutorial flow to `BattleScene` setup (Rank B title rendered + Rank D login) | TCG load times (~15 min title LOADING); WHPX arm64 blocked upstream |
 
@@ -164,9 +166,26 @@ game, but it never advances. Evidence (Houdini 9):
   nothing, and direct-loading Houdini 12 in place of A9 `libnb` (ART
   accepted the v6 table; no clean reject) changed nothing. The
   globals theory is ruled out as the executing null call, and libnb
-  mediation is exonerated for this crash — the fault sits inside
-  Houdini 12's first-load path regardless of loader (**fix TODO**, see
-  troubleshooting).
+  mediation is exonerated for this crash. **Root cause found
+  2026-12-11 (analyst trace):** Houdini 12's ZipArchive init
+  clusters resolve six A12-mangled symbols from
+  `libziparchive.so` into globals `0x6fff88…0x6fff9c` and set the
+  ready flag `0x6fffa0` if *any one* resolves; on Android-x86 9
+  only `_Z12EndIterationPv` exists under its A12 name, so ready=1
+  with `OpenArchiveFd` NULL — the first apk zip open calls through
+  null (sites `0x2b7386` / `0x2b6c38` / `0x2b6fca`). Zip extraction
+  precedes guest ELF mapping/registration, which is why the
+  P1-all, shim, and direct-load negatives all crashed identically:
+  zip dies first. **Fix1 live-tested 2026-12-11 21:38 — crash
+  CHANGED, zip fix proven:** `eip=0` is gone; the process now dies
+  ~400 ms after `Initialize … successfully` with SIGSEGV
+  SEGV_ACCERR, fault `0xdead0000`, pc `0x26671a` in
+  `/system/lib/libhoudini.so` — Houdini's `die()` poison write at
+  `0x2666b0`, i.e. an upstream checked failure on the main thread,
+  reached only after zip extraction passed. Next is the
+  identified-caller patch (fix2 lane): the `die()`→`ret`
+  diagnostic (`fix2diag`) and the globals-combo variant are
+  built, **NOT live-tested** (see troubleshooting).
 - Conclusion: a local wait, most consistent with an async-load completion
   signal (futex/atomic) lost under Houdini 9 vs Unity 6000.0.68f1 — a
   translator incompatibility, not a network problem. (Play Asset Delivery
@@ -206,8 +225,11 @@ but the title never rendered.)
   AMS/ART read the unprefixed props once at zygote preload). Run
   (`images/fgo-test-R4c-lowram2/`) downloaded the current 1.37 GB set
   (server asset version had rolled to a new directory) then died at
-  title load 21:02:20: UnityGfxDeviceW SIGTRAP abort (OOM path),
-  VmSize late3 3,993,708 kB (3.81 GiB). VA wall unchanged.
+  title load 21:02:21: SIGSEGV in Job.Worker 1 (tid 3883, fault
+  addr 0x1800), immediately after a UnityGfxDeviceW crash dump
+  (SIGTRAP) — zero `malloc(`/`bad_alloc` lines in the R4c logcat,
+  unlike R5. VmSize late3 3,993,708 kB (3.81 GiB). VA wall
+  unchanged.
 - **Low-RAM initrd experiment (2026-12-11, R5) — FAILED / ruled out.**
   Outer-initrd bind-mount injection of `ro.config.low_ram=true` (copies
   of the system/product build.props, Bliss's own device.prop idiom):
@@ -223,18 +245,72 @@ but the title never rendered.)
   by host-side file copy while the VM was off, since `savevm` is blocked
   on the WHPX path — a disk-file checkpoint, not an internal snapshot.
   No restore verdict recorded yet (**TODO**).
+- **Screen-quality launch-arg experiment (2026-12-11, R6) —
+  uninterpretable as a VA test.** Run
+  (`images/fgo-test-R6-screenquality/`) passed
+  `-screen-quality Very Low -job-worker-count 2` via the
+  supervisor's `am start -e unity` hook — the hook itself is
+  live-verified (launch Intent carries extras; activity Fully
+  drawn +12s928ms). Died 21:26:16: SIGSEGV in Job.Worker 0 (fault
+  addr `0x1c8e4`) with a UnityGfxDeviceW null-deref dump;
+  `malloc(`/`bad_alloc` count = 0; VmSize at 45 s 3,572,580 kB,
+  Threads 124; TitleScene never reached (count 0). Research
+  verdict: `-screen-quality` is documented standalone-only on
+  Android, and `Very Low` is two space-split tokens, so it likely
+  never engaged; `-job-worker-count` is valid on Android. R6
+  therefore tests neither lever cleanly. Correct next runs
+  (**TODO**): canary `-job-worker-count 0` with a thread census,
+  then R7 `-systemallocator`.
+- **Unity job-worker canary (2026-12-11) — arg proven,
+  insufficient alone.** `-job-worker-count 0` parsed live (logcat
+  `Creating JobQueue using job-worker-count value 0`); download-phase
+  VA stayed flat (scudo pinned at 315,208 kB; VmSize 3,722,740 kB
+  at 91.0% downloading, 134,888 kB free below 2 GiB), and the
+  post-download burst then arrived at about half the R4c rate
+  (+182,968 kB in 55 s) without shrinking — at the last capture
+  free below 2 GiB was 15,948 kB, largest hole 2,256 kB, and the
+  16,388 kB block count already at the fatal value 14: already in
+  the fatal envelope (~75% would die before a stable title).
+  Workers 0 serialises the burst; it does not create headroom.
+  Next run R7 (**TODO**), exact config `-systemallocator
+  -job-worker-count 0`, keeping workers 0 constant.
 
-The arm64 bundle on this guest installs, then crashes instantly
-(SIGSEGV `0xdead0000` in UnityMain).
+The arm64 bundle on this guest: the bridge is **present host-side
+and, with the right CPU string, live** (Bliss 15 inventory:
+`/vendor/lib64/libhoudini.so` is a real ELF64 x86-64 file,
+7,416,792 B; `abilist64` advertises `arm64-v8a`). **R1 (bare
+`qemu64`):** installs, then dies instantly — SIGSEGV `0xdead0000`
+in UnityMain ~2 s after Houdini 12.0.0a_z initializes; the
+translator gate there needs SSE4.2-family features bare `qemu64`
+lacks (opcode 920). Bare `qemu64` is the harness default and
+will always die there. **R2 (enriched CPU) LIVE WORKS:**
+`--cpu "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+aes,+pclmulqdq"`
+(exact string — load-bearing, do not trim) installs `arm64-v8a`,
+boots to the download phase (SERVANT tip; `du` 1345 MB), and
+**reached the title screen 2026-12-11 21:57 — Rank B on the
+Bliss 15 arm64 WHPX path**; ToS accepted. At title, SurfaceFlinger
+`--latency` on the BLAST layer gave a median present interval of
+32.4 ms (~30.9 fps; last 40 frames 31.7 ms) — the Unity 30 cap
+region — and the thread census was unsaturated: UnityMain
+0.38 core, UnityGfxDeviceW ~0.9 core, 1.38 cores total of 4.
+A windowed user-drive session the same evening recorded Rank A
+(`fgo-test` OK) with the download of the rolled asset set in
+progress (66.9% at close). Login completion, Terminal, and
+battle on this path remain **TODO**.
 
-### Bliss 16 — ARM64 needs TCG on this host
+### Bliss 16 — x86_64 guest; arm64 bundle needs TCG on this host
 
-Bliss 16's bridge is `libndk_translation` (not Houdini). Under WHPX the
-arm64 bundle aborts in a Unity job worker:
+Bliss 16 is an x86_64 BlissOS guest (Android 13); the arm64-v8a
+bundle runs through `libndk_translation` 0.2.3 (not Houdini).
+Under WHPX the arm64 bundle aborts in a Unity job worker:
 `CHECK failed: HostPlatform::kHasF16C`. Exposing
-`+f16c/+sse4.2/+avx/+xsave` via `-cpu` only changes the failure to SIGILL
-at the F16C convert itself — VEX execution is broken under WHPX on this
-host (the same XSAVE limitation behind the Phase 2 `host`/`max` crashes).
+`+f16c/+sse4.2/+avx/+xsave` via `-cpu` only changes the failure to
+SIGILL at the translator-emitted VEX F16C convert
+(`ConvertF16F32+15`) itself — VEX execution is broken under WHPX
+on this host. The post-fix Weil binary already contains the
+XSAVE fixes `b63d6420` + `3e985595` and still SIGILLs identically:
+Bliss 16/WHPX is closed until an upstream `#4196`-class fix
+lands.
 
 Under **TCG** (`--accel tcg --cpu max`) the same bundle runs cleanly:
 disclaimer → CONNECTING → cache-clear/data-update dialogs, with no

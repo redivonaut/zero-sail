@@ -52,7 +52,7 @@ TCG is QEMU's software CPU emulation: it works without hardware
 virtualization, but every guest instruction is translated
 (BLISS 16's arm64 workload is already translated once by
 `ndk_translation`, then emulated again by TCG — see
-[README Bliss 16](../README.md#bliss-16--arm64-needs-tcg-on-this-host)).
+[README Bliss 16](../README.md#bliss-16--x86_64-guest-arm64-bundle-needs-tcg-on-this-host)).
 Software emulation of an already-translated workload is simply
 slow; the recorded consequences are minutes-long cold boots and a
 download measured at roughly 2–5%/min on 2026-12-11 (circa, not a

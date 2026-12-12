@@ -81,7 +81,9 @@ README qualify those defaults:
   features are additive on the same `qemu64` base, so the WHPX XSAVE
   constraint is unchanged; `--cpu qemu64` restores the bare model
   explicitly (e.g. to reproduce the historical bare-default ARM32
-  experiments). See
+  experiments). With that enriched default the Bliss 15 arm64 bundle
+  reached the title screen (**Rank B**, 2026-12-11; login/Terminal/
+  battle TODO — see README Bliss 15). See
   [troubleshooting.md](troubleshooting.md#whpx-crashes-with--cpu-host-or-max-xsave--vp-exit).
 - **Bliss 16 (arm64) needs TCG with `-cpu max`.** Under WHPX the
   `libndk_translation` path aborts on its F16C check

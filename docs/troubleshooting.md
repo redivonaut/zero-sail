@@ -135,6 +135,14 @@ evidence is not restated — see
   was identical (`malloc(16777240)` → `bad_alloc`, VmSize 45 s
   3,978,444 kB). Low-RAM mode is not a VA lever here; the patched-ISO
   variant of the same prop is redundant.
+- **Heapsize (L1) downgraded pending discriminator:** the dalvik
+  main-space region (393,216 kB VMA = 2×192 MiB) tracks
+  `dalvik.vm.heapsize`, but that implied effective capacity
+  mismatches the vendor `heapsize=512m` prop. Discriminator boot
+  (`getprop dalvik.vm.heapsize` + `/data/local.prop`) pending
+  before any heapsize initrd run; a `256m` variant is built
+  temp-only (initrd sha256 `72e33e94…2093aa`) and **NOT**
+  live-tested.
 
 ## Android-x86 Houdini stall signature (zero syscalls)
 
@@ -215,10 +223,67 @@ evidence is not restated — see
   has no libnb (direct-load era); post-boot bind-mounts cannot reach
   zygote (`CLONE_NEWNS`) — pre-zygote initrd binds are the feasible
   placement channel for shim/direct variants (now proven live for
-  both). **Prime suspect now (analyst tracing, fix TBD — TODO):**
-  the `getVendorNamespace()` NULL-return chain / TCB-init gate
-  (+0x38 slot A9 ART never calls). No fix is drafted here pending
-  that trace.
+  both). **Analyst trace 2026-12-11 — root cause: ZipArchive
+  `OpenArchiveFd` cluster (Houdini 12 dlsym).** Three init clusters
+  (`0x2b71ec` / `0x2b747c` / `0x2b75b5`) `dlopen("libziparchive.so")`
+  and `dlsym` six **A12-mangled** symbols into globals
+  `0x6fff88…0x6fff9c` (`OpenArchiveFd`, `CloseArchive`, `FindEntry`,
+  `StartIteration`, `Next`, `EndIteration`), then set ready flag
+  `0x6fffa0 = 1` if **any one** resolves. A9 `libziparchive.so`
+  exports only `_Z12EndIterationPv` under its A12 name; the other
+  five are absent (A9 exports the older `PPv`/`Pv`/`RK9ZipString`
+  forms), so ready=1 with `OpenArchiveFd` NULL (`0x6fff88`). The
+  first apk zip open then calls through null, unchecked: site B
+  `0x2b7386` (`call *%eax`, helper `0x2b7300`; best tombstone
+  match, `eax=0`), C `0x2b6c38`, A `0x2b6fca` — same pointer, same
+  bug; which fires first for FGO is UNKNOWN (path-form dependent).
+  **Why P1-all / SHIM / DL were all unchanged:** zip extraction
+  happens *before* guest ELF mapping/registration, so the
+  shared-globals getter is never reached — those negatives are
+  explained, not new mysteries. The same trace also kills the old
+  prime suspects: A9 `libnativeloader` **does** call `+0x38`
+  (`LoadLibraryExt`) on the bridge path and the TCB-init gate
+  **is** set by once-init before guest load — the gate/+0x38
+  theory is dead; the `getVendorNamespace()` NULL return is
+  tolerated on both link paths — the vendor-ns theory is dead.
+  The six shared-globals sites remain a *latent* second bug
+  (predicted fault `0x420`), still behind the new `die()` trigger
+  below. **Fix1 built:** in-place patch of
+  `libhoudini-versym.so` only (241 B) — five symbol strings renamed
+  to A9 names (`EndIteration` already identical), FindEntry ABI
+  conversion at the B/C sites, StartIteration prefix-null pushes
+  in A, C offset loads dispatched to the A9 ZipEntry offset; output
+  `libhoudini-versym-fix1.so` sha256 `03313d99…5703f20f`, sfs
+  `candid-canonical-versym-fix1.sfs` (48,119,808 B, sha256
+  `9e82687f26ed…9aeb832`), extraction-verified (343 files).
+  **Fix1 live-tested 2026-12-11 21:38
+  (`images/fgo-test-transplant10-fix1/`) — crash CHANGED, zip fix
+  proven:** `Initialize … successfully` 21:38:21.836 →
+  `nbitf: getVendorNamespace()` 21:38:21.862 → five
+  `Expected CPU feature … is not supported` lines 21:38:21.914 →
+  `Fatal signal 11 (SIGSEGV), code 2 (SEGV_ACCERR), fault addr
+  0xdead0000 in tid 4959` (main thread) 21:38:22.237, `#00 pc
+  0026671a /system/lib/libhoudini.so` — ~400 ms after Initialize,
+  and a later stage than the pre-fix1 `eip=0` death. `0x26671a`
+  is the deliberate poison write inside Houdini's universal fatal
+  routine `die()` at `0x2666b0`
+  (`mov byte ptr [0xdead0000],0x61`): some checked operation
+  failed upstream in first-guest-load and Houdini entered its
+  fatal routine — the tombstone names the messenger, not the
+  failing check; no `Fatal error (ID:…)` line appears in the
+  fix1 logcat. **Next is the fix2 identified-caller patch:**
+  name the caller from the existing tombstone stack (return word
+  at `[esp+0x2c]`), then apply that one targeted bail. Built
+  temp-only and extraction-verified but **NOT live-tested:**
+  `fix2diag` (1-byte die-entry return at `0x2666b0`, diagnostic:
+  segv→hang at the fatal caller; sfs sha256
+  `97e5f96e980481cc4b5c632f95151efeeef04eb901d570c318b01ce1afc99099`)
+  and `fix2` globals combo (fix1 + P1-all + 20 deref defaults;
+  sfs sha256
+  `ddb4e51c92ec1a9858a8f6e6375d9305a2880e62008e2f871fd61a02dad6f835`),
+  staged for the following stage — predicted unchanged on the
+  current signature, since the trigger fires before any globals
+  consumer is reached.
 - **See also:** README Android-x86 post-disclaimer stall (Transplant 2).
 
 ## Diagnostic tooling pointers
