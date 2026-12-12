@@ -210,6 +210,16 @@ pub struct QemuConfig {
     /// `ram_guard_check`); `--ram-guard-gb 0` refuses only when available
     /// RAM cannot cover the guest itself.
     pub ram_guard_gb: Option<u64>,
+    /// `fgo-test` only: `--no-drive-taps` (hands-off/user-drive): skip
+    /// every post-launch supervisor tap (toast/drive/late) plus the serial
+    /// pc-dump/stall/strace diagnostics; 45 s capture, presence/foreground
+    /// polls, and final classification still run. Supervisor-side only.
+    pub no_drive_taps: bool,
+    /// `fgo-test` only: `--hold-open`: after pre-park classification
+    /// evidence, park instead of shutting QEMU down until a `STOP` file
+    /// in the screendump dir or a stdin `quit` line (see `park_hold_open`),
+    /// then graceful shutdown + verdict. Supervisor-side only.
+    pub hold_open: bool,
 }
 
 impl Default for QemuConfig {
@@ -244,6 +254,8 @@ impl Default for QemuConfig {
             setprops: Vec::new(),
             launch_unity_extra: None,
             ram_guard_gb: None,
+            no_drive_taps: false,
+            hold_open: false,
         }
     }
 }
@@ -2784,6 +2796,129 @@ fn capture_smaps(s: &AndroidSession, dir: &Path, label: &str) -> String {
     )
 }
 
+/// True when `--no-drive-taps` hands input entirely to the human: the
+/// single predicate gating toast/drive/late taps + serial diagnostics.
+fn should_skip_drive_taps(cfg: &QemuConfig) -> bool {
+    cfg.no_drive_taps
+}
+
+/// Sentinel-file stop check for `--hold-open`: true iff the file exists.
+/// Filesystem-only so the park loop stays unit-testable (no QEMU/stdin).
+fn hold_open_stop_requested(stop_path: &Path) -> bool {
+    stop_path.exists()
+}
+
+/// `--hold-open` park cadence (presence polls run every 6th pass).
+const HOLD_OPEN_POLL: Duration = Duration::from_secs(5);
+
+/// `--hold-open` parking (see `QemuConfig::hold_open`): hold the guest
+/// open after pre-park evidence instead of shutting QEMU down, until a
+/// stop signal checked every `HOLD_OPEN_POLL`: a `STOP` file in the
+/// screendump dir (printed live — steps otherwise surface only when
+/// `run_fgo_test` returns), a stdin `quit` line (reader thread+channel;
+/// EOF disables that signal), or QEMU exiting on its own (poweroff or
+/// external QMP `quit`, via `try_wait`). Fresh QMP `query-status` per
+/// pass lets external clients connect between passes. A gone game is
+/// logged once and parking continues (user may relaunch in-guest); the
+/// caller then runs snapshot-before-shutdown + shutdown + verdict on
+/// the pre-park evidence (park play is not reclassified). No signal
+/// handling (std has none without a crate): Ctrl+C would orphan QEMU.
+fn park_hold_open(
+    s: &mut AndroidSession,
+    screendump_dir: &Path,
+    presence: &mut GamePresenceTracker,
+) {
+    let stop_path = screendump_dir.join("STOP");
+    // A stale STOP from an earlier run must not end this hold instantly.
+    let _ = std::fs::remove_file(&stop_path);
+    let entry = format!(
+        "hold-open: parking with QEMU open; touch {} or type 'quit' on stdin to stop (do not use Ctrl+C — it would orphan QEMU)",
+        stop_path.display()
+    );
+    eprintln!("{entry}");
+    s.steps.push(entry);
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        for line in stdin.lock().lines() {
+            match line {
+                Ok(l) if l.trim().eq_ignore_ascii_case("quit") => {
+                    let _ = tx.send(());
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    });
+    let mut last_status = String::new();
+    let mut gone_logged = false;
+    let mut qmp_failure_logged = false;
+    let mut stdin_closed_logged = false;
+    let mut pass = 0u64;
+    let reason: String = loop {
+        pass += 1;
+        if let Ok(Some(status)) = s.child.try_wait() {
+            break format!("QEMU exited while parked ({status})");
+        }
+        if hold_open_stop_requested(&stop_path) {
+            break "STOP file appeared".to_string();
+        }
+        match rx.try_recv() {
+            Ok(()) => break "stdin 'quit' received".to_string(),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                if !stdin_closed_logged {
+                    stdin_closed_logged = true;
+                    s.steps
+                        .push("hold-open: stdin closed (EOF); relying on STOP file".to_string());
+                }
+            }
+        }
+        match QmpClient::connect(s.cfg.qmp_port, &mut s.child) {
+            Ok(mut q) => {
+                let _ = q.execute("qmp_capabilities");
+                if let Ok(status) = q.execute("query-status") {
+                    let text = status.to_string();
+                    if text != last_status {
+                        last_status = text.clone();
+                        s.steps.push(format!("hold-open: QMP query-status: {text}"));
+                    }
+                }
+            }
+            Err(_) if !qmp_failure_logged => {
+                qmp_failure_logged = true;
+                s.steps.push(
+                    "hold-open: QMP unavailable; parking on STOP/stdin/child-exit only".to_string(),
+                );
+            }
+            Err(_) => {}
+        }
+        if pass % 6 == 0 {
+            let obs = poll_game_presence(s, presence.main_pid);
+            let gone = presence.observe(&obs);
+            if gone && !gone_logged {
+                gone_logged = true;
+                let note = format!(
+                    "hold-open: game process gone while parked (main pid {:?} missing {} polls); staying parked — relaunch FGO in the guest or STOP to shut down",
+                    presence.main_pid, presence.missing_polls
+                );
+                eprintln!("{note}");
+                s.steps.push(note);
+            } else if obs.foreground_fgo && gone_logged {
+                gone_logged = false;
+                s.steps
+                    .push("hold-open: FGO foreground again while parked".to_string());
+            }
+        }
+        s.wait_seconds(HOLD_OPEN_POLL);
+    };
+    let _ = std::fs::remove_file(&stop_path);
+    let exit_note = format!("hold-open: stop signal: {reason}; resuming shutdown");
+    eprintln!("{exit_note}");
+    s.steps.push(exit_note);
+}
+
 /// Phase 4 discrimination test: boot Android (live image), install the given
 /// APK splits with `adb install-multiple`, launch FGO via monkey, drive
 /// the opening screens with taps + screendumps (plus `late_rounds` late
@@ -2811,6 +2946,8 @@ fn capture_smaps(s: &AndroidSession, dir: &Path, label: &str) -> String {
 /// before launch (late-bound props only; see the field docs), and
 /// `cfg.launch_unity_extra`, when set and not resuming, replaces
 /// the monkey launch with an `am start -e unity` launch.
+/// `cfg.no_drive_taps` skips post-launch taps + serial diagnostics;
+/// `cfg.hold_open` parks in `park_hold_open` after classification.
 pub fn run_fgo_test(
     cfg: &QemuConfig,
     boot_timeout: Duration,
@@ -3384,7 +3521,7 @@ pub fn run_fgo_test(
     s.steps.push(format!("screendump@45s: {sd2}"));
     s.steps.push(capture_smaps(&s, screendump_dir, "45s"));
 
-    if s.serial_diag_sent {
+    if s.serial_diag_sent && !should_skip_drive_taps(cfg) {
     // --- Userspace stack sample (eu-stack) ----------------------------------
     // UnityMain burns CPU with zero network/file syscalls (strace-verified):
     // a userspace spin. eu-stack (ptrace unwind, no signals -- SIGQUIT dumps
@@ -3586,7 +3723,12 @@ pub fn run_fgo_test(
     }
 
     } else {
-        s.steps.push("skipping strace: no guest serial shell (diag never sent)".to_string());
+        s.steps.push(if should_skip_drive_taps(cfg) {
+            "--no-drive-taps set: skipping pc-dump/stall-snapshot/strace diagnostics (hands-off session)"
+                .to_string()
+        } else {
+            "skipping strace: no guest serial shell (diag never sent)".to_string()
+        });
     }
     // --- Drive input toward Rank B/C ---------------------------------------
     // The opening disclaimer screen is static (identical frames 12s-45s):
@@ -3622,7 +3764,14 @@ pub fn run_fgo_test(
     // (center ~617,202) — the earlier tap variants at y~261-269 landed BELOW
     // the bubble (bottom edge y=249) and passed through to the game. BACK
     // is a no-op on this window by design (no key handler), so taps only.
-    for attempt in 1..=4u32 {
+    if should_skip_drive_taps(cfg) {
+        s.steps.push(
+            "--no-drive-taps set: skipping immersive-toast dismiss taps, drive taps, and late taps"
+                .to_string(),
+        );
+    }
+    let toast_attempts = if should_skip_drive_taps(cfg) { 0 } else { 4 };
+    for attempt in 1..=toast_attempts {
         let f = s
             .adb_shell(
                 "dumpsys window windows | grep mCurrentFocus; dumpsys activity activities 2>/dev/null | grep -iE 'mResumedActivity|topResumedActivity' | head -3",
@@ -3651,7 +3800,7 @@ pub fn run_fgo_test(
         }
     }
     // (fraction-x, fraction-y, wait-after-secs, label)
-    let drive_taps: &[(f32, f32, u64, &str)] = &[
+    let all_drive_taps: &[(f32, f32, u64, &str)] = &[
         (0.50, 0.50, 20, "tap center (advance splash)"),
         (0.50, 0.50, 20, "tap center again"),
         // Data-update confirmation dialog (reached on Bliss): right button
@@ -3660,6 +3809,11 @@ pub fn run_fgo_test(
         (0.50, 0.50, 20, "tap center (post-download prompt?)"),
         (0.50, 0.50, 25, "tap center (late transition?)"),
     ];
+    let drive_taps: &[(f32, f32, u64, &str)] = if should_skip_drive_taps(cfg) {
+        &[]
+    } else {
+        all_drive_taps
+    };
     // Early exit on a fatal game crash: once a hard-fatal signature is
     // seen in the drive/late loops (never during the launch-frames
     // phase above), skip the remaining rounds and fall through to the
@@ -3733,7 +3887,12 @@ pub fn run_fgo_test(
     // (Fully drawn +1m50s..+2m29s; a black transition frame appeared at the
     // last drive tap). Watch longer for the splash to advance on its own
     // (slow shader/scene load vs true stall), tapping center occasionally.
-    for i in 1..=late_rounds.max(1) {
+    let late_n = if should_skip_drive_taps(cfg) {
+        0
+    } else {
+        late_rounds.max(1)
+    };
+    for i in 1..=late_n {
         if fatal_early_exit {
             break;
         }
@@ -3781,7 +3940,7 @@ pub fn run_fgo_test(
         ));
     }
 
-    if s.serial_diag_sent && !fatal_early_exit {
+    if s.serial_diag_sent && !fatal_early_exit && !should_skip_drive_taps(cfg) {
     // Second stall snapshot (late): compare UnityMain state/CPU growth and
     // socket states against the first snapshot (spin vs park discrimination).
     s.suppress_diag_resend = true;
@@ -3809,7 +3968,11 @@ pub fn run_fgo_test(
     s.suppress_diag_resend = false;
 
     } else if !fatal_early_exit {
-        s.steps.push("skipping stall snapshot2: no guest serial shell (diag never sent)".to_string());
+        s.steps.push(if should_skip_drive_taps(cfg) {
+            "--no-drive-taps set: skipping stall snapshot2 (hands-off session)".to_string()
+        } else {
+            "skipping stall snapshot2: no guest serial shell (diag never sent)".to_string()
+        });
     }
     // Re-query focus after driving (the 20 s value may be stale).
     let focus = s
@@ -3896,6 +4059,13 @@ pub fn run_fgo_test(
                 || (lc.contains("signal 11 (SIGSEGV)") && lc.contains("UnityMain"))
         })
         .unwrap_or(false);
+    if cfg.hold_open {
+        let pre_park_launched = focus.contains("aniplex");
+        s.steps.push(format!(
+            "hold-open: pre-park evidence: launched={pre_park_launched} init_failed={init_failed} render_crashed={render_crashed} (final verdict uses this pre-park evidence)"
+        ));
+        park_hold_open(&mut s, screendump_dir, &mut presence);
+    }
     s.maybe_save_snapshot_before_shutdown();
     let exited = s.shutdown();
     let _log = s.serial_log_text();
@@ -4689,5 +4859,41 @@ mod tests {
             !joined.contains("ram-guard") && !joined.contains("ram_guard"),
             "args: {joined}"
         );
+    }
+
+    #[test]
+    fn no_drive_taps_predicate_and_hold_open_default() {
+        use super::should_skip_drive_taps;
+        assert!(!should_skip_drive_taps(&QemuConfig::default()));
+        assert!(!QemuConfig::default().hold_open);
+        let cfg = QemuConfig {
+            no_drive_taps: true,
+            hold_open: true,
+            ..QemuConfig::default()
+        };
+        assert!(should_skip_drive_taps(&cfg));
+        assert!(cfg.hold_open);
+        // Supervisor-side only: the QEMU command line is byte-identical.
+        let joined = cfg.build_args().join(" ");
+        assert_eq!(joined, QemuConfig::default().build_args().join(" "));
+    }
+
+    #[test]
+    fn hold_open_stop_file_check() {
+        use super::hold_open_stop_requested;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let path = std::env::temp_dir().join(format!(
+            "zero-sail-hold-open-stop-{}-{nanos}.STOP",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        assert!(!hold_open_stop_requested(&path));
+        std::fs::write(&path, "").expect("create STOP sentinel");
+        assert!(hold_open_stop_requested(&path));
+        let _ = std::fs::remove_file(&path);
+        assert!(!hold_open_stop_requested(&path));
     }
 }

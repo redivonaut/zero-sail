@@ -60,7 +60,7 @@ USAGE:
                              [--memory MB] [--smp N] [--cpu C] [--machine M] [--window] [--vga-device D] [--no-grab]
                              [--loadvm TAG] [--snapshot-after-boot TAG] [--snapshot-before-shutdown TAG]
                              [--skip-install] [--no-reinstall] [--setprop KEY=VALUE]...
-                             [--launch-unity-extra ARGS]
+                             [--launch-unity-extra ARGS] [--no-drive-taps] [--hold-open]
                              Phase 4 discrimination test: install the APK
                              splits in DIR (extracted from the user's .xapk)
                              with adb install-multiple, launch FGO, capture
@@ -108,6 +108,12 @@ USAGE:
                              only; supervisor-side, no QEMU arg). `--launch-unity-extra ARGS`
                              replaces the monkey launch with `am start ... -e unity \"ARGS\"`
                              (ignored with `--skip-install`, which never relaunches).
+                             `--no-drive-taps` (hands-off/user-drive): skip every post-launch
+                             supervisor tap (toast dismiss, drive taps, late taps) and the
+                             serial diagnostics; 45s capture + final classification still run.
+                             `--hold-open`: after classification evidence, keep QEMU open
+                             instead of shutting down; touch `<screendump-dir>/STOP` or type
+                             `quit` on stdin to stop (then graceful shutdown + verdict).
                              `--ram-guard-gb N` (all spawning subcommands; supervisor-side):
                              refuse to spawn when host available RAM < guest `--memory` + N GiB.
                              Default off: warn-only when available < guest + 4 GiB (spawn
@@ -138,7 +144,9 @@ With no subcommand, `probe` runs.
 /// `QemuConfig::launch_unity_extra`), and `--ram-guard-gb N` (GiB;
 /// strict host-RAM guard — refuse spawn below guest `--memory` + N GiB;
 /// unset stays warn-only with a 4 GiB margin; see
-/// `QemuConfig::ram_guard_gb`).
+/// `QemuConfig::ram_guard_gb`), and `--no-drive-taps` / `--hold-open`
+/// (`fgo-test` hands-off taps / park-after-classification; see the
+/// `QemuConfig` field docs).
 /// Scanning starts at `args[1]` (`args[0]` is the subcommand); value flags
 /// consume the following arg, and a missing or unparseable numeric value
 /// leaves the current setting unchanged. Unknown flags are ignored
@@ -287,6 +295,16 @@ fn parse_config_args(args: &[String], mut cfg: QemuConfig) -> QemuConfig {
                     }
                 }
                 i += 1;
+            }
+            "--no-drive-taps" => {
+                // Hands-off user-drive mode (see QemuConfig::no_drive_taps):
+                // supervisor-side only, takes no value, emits no QEMU arg.
+                cfg.no_drive_taps = true;
+            }
+            "--hold-open" => {
+                // Park after classification instead of shutting down (see
+                // QemuConfig::hold_open): supervisor-side only, no value.
+                cfg.hold_open = true;
             }
             _ => {}
         }
@@ -899,6 +917,22 @@ mod tests {
         }
         let cfg = parse_config_args(&argv(&["fgo-test"]), QemuConfig::default());
         assert!(!cfg.no_reinstall);
+    }
+
+    #[test]
+    fn no_drive_taps_and_hold_open_parse_in_any_position() {
+        for a in [
+            vec!["fgo-test", "--no-drive-taps", "--hold-open"],
+            vec!["fgo-test", "--hold-open", "--window", "--no-drive-taps"],
+            vec!["fgo-test", "--guest", "bliss", "--hold-open", "--no-drive-taps"],
+        ] {
+            let cfg = parse_config_args(&argv(&a), QemuConfig::default());
+            assert!(cfg.no_drive_taps, "argv: {a:?}");
+            assert!(cfg.hold_open, "argv: {a:?}");
+        }
+        let cfg = parse_config_args(&argv(&["fgo-test"]), QemuConfig::default());
+        assert!(!cfg.no_drive_taps);
+        assert!(!cfg.hold_open);
     }
 
     #[test]
