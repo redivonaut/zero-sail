@@ -1939,6 +1939,14 @@ impl AndroidSession {
             "human-monitor-command",
             serde_json::json!({"command-line": format!("savevm {tag}")}),
         ) {
+            // HMP errors come back inside an Ok result string (e.g.
+            // WHPX blocks savevm: "Error: State blocked due to missing
+            // dirty memory tracking support...") — a bare Ok is NOT
+            // proof a snapshot exists. Treat an error-looking result
+            // as failure so callers never trust a phantom snapshot.
+            Ok(ret) if ret.to_string().to_lowercase().contains("error") => {
+                format!("not saved (savevm '{tag}' HMP error: {ret})")
+            }
             Ok(ret) => format!("saved snapshot '{tag}' (QMP returned {ret})"),
             Err(e) => format!("savevm '{tag}' failed: {e}"),
         }
