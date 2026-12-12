@@ -287,7 +287,7 @@ cargo run --quiet -- boot-android --guest bliss16 --accel tcg --cpu max --memory
 The Phase 1/2 record above describes QEMU 11.1.0. A 2026-12-11
 research report ranked the next candidates for getting from the
 ~0.7 sampled FPS TCG baseline toward playable. None of the entries
-below is adopted or locally measured yet — they are proposals to
+below is adopted yet (P1 alone tested 2026-12-11, negative) — they are proposals to
 test one variable at a time, in rank order, with the same
 single-variable discipline as Phase 1. Gain figures in the report
 are estimates unless a measurement is cited.
@@ -304,13 +304,13 @@ disappear on an Intel host running 11.1.3; issue
 filed against 11.1.0, is the XSAVE buffer-length mismatch. Issue
 [#4385](https://gitlab.com/qemu-project/qemu/-/work_items/4385)
 (AMD VP-exit-4) reportedly persisted on `q35` machine type across
-upstream WHPX patches. These are upstream reports under
-verification here — P1 below is a candidate to test, not an
+upstream WHPX patches. These are upstream reports; P1 was tested
+locally 2026-12-11 and failed — not an
 established or locally verified fix.
 
 | # | Candidate | Mechanism (one line) | Status |
 |---|---|---|---|
-| P1 | Post-fix QEMU binary via `ZERO_SAIL_QEMU` for Bliss16 WHPX + F16C | The two commits above fix WHPX XSAVE get/set and CPUID[0xD] size reporting that make XSAVE/VEX models fail on 11.1.0–11.1.3; if Hyper-V then delivers the VEX F16C convert, `libndk_translation`'s hard `kHasF16C` check passes *and executes*. | Candidate under verification (upstream-reported; local test pending, not locally verified). No code change — `locate_qemu()` already honors `ZERO_SAIL_QEMU`; use a post-fix Windows master build (Weil 12.0.0-rc3) in a separate dir, binary as the only variable, and do not `--loadvm` old snapshots under the new binary. |
+| P1 | Post-fix QEMU binary via `ZERO_SAIL_QEMU` for Bliss16 WHPX + F16C | The two commits above fix WHPX XSAVE get/set and CPUID[0xD] size reporting that make XSAVE/VEX models fail on 11.1.0–11.1.3; if Hyper-V then delivers the VEX F16C convert, `libndk_translation`'s hard `kHasF16C` check passes *and executes*. | **Tested 2026-12-11 — negative** (main-session live run; evidence `images/fgo-test-p1-weil/fgo-logcat-live.txt`): Weil `qemu-w64-setup-20261211` (self-reports QEMU 11.1.93 / v11.2.0-rc3-12140-g4b87b3e9ee; SHA-512 verified against publisher, installed side-by-side at `C:\qemu-weil12`, selected via `ZERO_SAIL_QEMU`) boots Bliss 16 WHPX (cpu `qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+aes,+pclmulqdq,+x2apic,+f16c,+xsave`, smp4/8192/q35) with no XSAVE VP-exit — only repeated `WHPX: Failed to set register 00002095, hr=c0350005` warnings — so the upstream XSAVE-state fix works for boot. But FGO still SIGILLs identically (`ndk_translation` init 20:20:05; `Cannot process signal 4` at `ConvertF16F32+15` 20:20:09; SIGABRT `UnityGfxDeviceW` ~5 s after Unity init): VEX F16C execution remains broken under WHPX on this Ryzen 5700X3D host, Bliss 16 arm64 stays TCG-only here, matching the #5031 pattern (messages vanish, crash persists). No code change — `locate_qemu()` already honors `ZERO_SAIL_QEMU`; do not `--loadvm` old snapshots under the new binary. |
 | P2 | Runtime `wm size`/`wm density` downscale on TCG snapshots | SwiftShader rasterization, SurfaceFlinger composition, and screendump cost scale with framebuffer pixels; supervisor taps are fractions of the runtime size, so the harness keeps driving correctly, and the tuple is unchanged so snapshots stay valid. | Untried on a restored session; plausibly 1.5–2.5× render-bound gain *(est., unmeasured)* at 640×480 vs 1024×768 — iteration speed on TCG, not playability alone. Treat as a per-boot runtime setting (override persistence across reboot unverified) and reapply after restore. |
 | P3 | Bliss `ANGLE=1` append | Bliss cmdline docs: `nomodeset ANGLE=1` or `HWACCEL=0 ANGLE=1` in a VM selects SwiftShader-Vulkan via ANGLE (SwANGLE) instead of the legacy SwiftShader EGL fork. | Untried; append-only (no code change) but needs a cold boot, so the login snapshot cannot be reused. Unknown sign/magnitude *(no perf data found)* — falsify cheaply and verify the renderer actually changed (`dumpsys SurfaceFlinger` / `ro.hardware.egl`). |
 | P4 | VirGL `virtio-vga-gl` + `HWC=drm_minigbm`/`GRALLOC=minigbm_arcvm` | Guest Mesa virgl forwards GLES to the host `libvirglrenderer`/ANGLE GPU (the research report notes the host DLLs are present in the installed QEMU), removing SwiftShader from the guest CPU path; needs modeset, so drop `nomodeset HWACCEL=0`, plus `video=<res>` in the append. | Not yet implemented: the supervisor has no VGA/display-GL option (`build_args` offers only `none`/`sdl` display), so this needs new `--vga-device`-style plumbing (`-device virtio-vga-gl,edid=on -display sdl,gl=on`). Distinct from the wedged `drmfb`+`gbm` on std VGA — here a real DRM device exists. QMP screendump of a GL surface is unverified. |

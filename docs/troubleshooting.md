@@ -21,10 +21,14 @@ evidence is not restated — see
   state` — see issues
   [#5031](https://gitlab.com/qemu-project/qemu/-/work_items/5031)
   and [#4196](https://gitlab.com/qemu-project/qemu/-/work_items/4196).
-  The candidate to test is a post-fix Windows build (Weil
-  12.0.0-rc3 / master builds) via `ZERO_SAIL_QEMU`; local
-  verification is pending. The failure signatures above remain the
-  recorded behaviour of QEMU 11.1.0 on this host.
+  Tested locally 2026-12-11 on the post-fix Weil build
+  (`qemu-w64-setup-20261211`, self-reporting QEMU 11.1.93 /
+  v11.2.0-rc3-12140-g4b87b3e9ee, via `ZERO_SAIL_QEMU`): Bliss 16
+  WHPX boots with F16C+XSAVE exposed (no XSAVE VP-exit; only
+  repeated `WHPX: Failed to set register 00002095, hr=c0350005`
+  warnings), but the game still SIGILLs at `ConvertF16F32+15` —
+  Bliss 16 arm64 remains TCG-only here. The failure signatures
+  above remain the recorded behaviour of QEMU 11.1.0 on this host.
 
 ## `ndk_translation` kHasF16C abort, and SIGILL with VEX (Bliss 16)
 
@@ -37,6 +41,8 @@ evidence is not restated — see
   Job.Worker thread, backtrace at `ConvertF16F32+15` — still SIGILL.
   Exposing XSAVE without AVX does not rescue the VEX.128 F16C path
   under WHPX on this host.
+  Retested on the post-fix Weil binary 2026-12-11: identical
+  SIGILL (see XSAVE update above).
 - **Cause:** VEX execution is broken under WHPX on this host — the
   same XSAVE limitation as above (README).
   `libndk_translation` therefore cannot get a working F16C path there.
