@@ -182,8 +182,24 @@ function Find-QemuWindow {
 function Get-GuestSize {
     # connect first: the hostfwd port only exists while QEMU runs, and adb
     # does not auto-connect a serial it has never seen.
-    & $Adb connect $AdbSerial 2>$null | Out-Null
-    $out = & $Adb -s $AdbSerial shell wm size 2>$null | Out-String
+    # Probes must never be fatal: under $ErrorActionPreference=Stop a native
+    # command's stderr (e.g. "adb: device offline" while the guest still
+    # boots, or a port that is not listening yet) raises a TERMINATING
+    # NativeCommandError that kills the script - exactly what a pre-boot
+    # auto-spawn hits on its first attempt (reproduced 2026-12-12: the
+    # supervisor-spawned bridge died before its retry loop could retry).
+    # Probe with EAP Continue + catch; the retry loop treats any failure
+    # as "not ready yet" and tries again.
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        & $Adb connect $AdbSerial 2>$null | Out-Null
+        $out = & $Adb -s $AdbSerial shell wm size 2>$null | Out-String
+    } catch {
+        $out = ''
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
     # Prefer an active override (`wm size WxH`) over the physical panel: when
     # one is set the guest renders - and `input tap` interprets coordinates -
     # in the override's space, not the panel's. Mapping against Physical here
