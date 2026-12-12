@@ -66,6 +66,7 @@ USAGE:
                              [--loadvm TAG] [--snapshot-after-boot TAG] [--snapshot-before-shutdown TAG]
                              [--skip-install] [--no-reinstall] [--setprop KEY=VALUE]...
                              [--launch-unity-extra ARGS] [--no-drive-taps] [--hold-open]
+                             [--bridge] [--no-bridge]
                              Phase 4 discrimination test: install the APK
                              splits in DIR (extracted from the user's .xapk)
                              with adb install-multiple, launch FGO, capture
@@ -119,6 +120,12 @@ USAGE:
                              `--hold-open`: after classification evidence, keep QEMU open
                              instead of shutting down; touch `<screendump-dir>/STOP` or type
                              `quit` on stdin to stop (then graceful shutdown + verdict).
+                             `--bridge` / `--no-bridge` (all spawning subcommands):
+                             auto-spawn scripts/mouse-bridge.ps1 (guest touch gestures:
+                             tap/drag/hold/scroll) with QEMU. Default is auto — on for
+                             `--window` runs, off headless; `--bridge` forces it on,
+                             `--no-bridge` suppresses it. Killed on shutdown, re-spawned
+                             on the next launch.
                              `--ram-guard-gb N` (all spawning subcommands; supervisor-side):
                              refuse to spawn when host available RAM < guest `--memory` + N GiB.
                              Default off: warn-only when available < guest + 4 GiB (spawn
@@ -264,6 +271,16 @@ fn parse_config_args(args: &[String], mut cfg: QemuConfig) -> QemuConfig {
                 // SDL window instead of headless display (interactive use;
                 // screendump-driven runs stay the default).
                 cfg.headless = false;
+            }
+            "--bridge" => {
+                // Force-spawn scripts/mouse-bridge.ps1 (guest touch
+                // gestures) alongside QEMU. Default is auto: windowed
+                // runs spawn it, headless runs skip it (see
+                // QemuConfig::bridge / bridge_wanted).
+                cfg.bridge = Some(true);
+            }
+            "--no-bridge" => {
+                cfg.bridge = Some(false);
             }
             "--vga-device" => {
                 if let Some(v) = next {
@@ -1009,6 +1026,27 @@ mod tests {
         let cfg = parse_config_args(&argv(&["fgo-test"]), QemuConfig::default());
         assert!(!cfg.no_drive_taps);
         assert!(!cfg.hold_open);
+    }
+
+    #[test]
+    fn bridge_flags_parse_in_any_position() {
+        for a in [
+            vec!["fgo-test", "--bridge"],
+            vec!["fgo-test", "--window", "--bridge"],
+            vec!["fgo-test", "--hold-open", "--bridge", "--window"],
+        ] {
+            let cfg = parse_config_args(&argv(&a), QemuConfig::default());
+            assert_eq!(cfg.bridge, Some(true), "argv: {a:?}");
+        }
+        for a in [
+            vec!["fgo-test", "--no-bridge"],
+            vec!["fgo-test", "--window", "--no-bridge"],
+        ] {
+            let cfg = parse_config_args(&argv(&a), QemuConfig::default());
+            assert_eq!(cfg.bridge, Some(false), "argv: {a:?}");
+        }
+        let cfg = parse_config_args(&argv(&["fgo-test", "--window"]), QemuConfig::default());
+        assert_eq!(cfg.bridge, None, "default is auto (windowed => on)");
     }
 
     #[test]

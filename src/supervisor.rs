@@ -241,6 +241,14 @@ pub struct QemuConfig {
     /// in the screendump dir or a stdin `quit` line (see `park_hold_open`),
     /// then graceful shutdown + verdict. Supervisor-side only.
     pub hold_open: bool,
+    /// Mouse-bridge auto-spawn (`scripts/mouse-bridge.ps1`, guest touch
+    /// gestures). `None` (default) = auto: spawn for windowed runs
+    /// (`!headless`), skip headless. `Some(true)` (`--bridge`) forces the
+    /// spawn even headless; `Some(false)` (`--no-bridge`) never spawns.
+    /// The bridge child is killed by `AndroidSession::shutdown` and
+    /// re-spawned on the next launch. Supervisor-side only; never emits
+    /// a QEMU arg.
+    pub bridge: Option<bool>,
 }
 
 impl Default for QemuConfig {
@@ -278,6 +286,7 @@ impl Default for QemuConfig {
             ram_guard_gb: None,
             no_drive_taps: false,
             hold_open: false,
+            bridge: None,
         }
     }
 }
@@ -1836,6 +1845,10 @@ fn serial_housekeeping(
 pub struct AndroidSession {
     cfg: QemuConfig,
     child: Child,
+    /// Auto-spawned guest touch-gesture bridge (see `spawn_mouse_bridge`);
+    /// killed by `shutdown`. `None` when headless, `--no-bridge`, the
+    /// script is missing, or the spawn failed.
+    bridge: Option<Child>,
     serial_link: Option<SerialLink>,
     /// True once the serial diag batch has been typed at the guest root
     /// shell. Gates the root-serial diagnostics in `run_fgo_test`
@@ -1993,6 +2006,16 @@ impl AndroidSession {
         }
 
         let mut child = spawn_qemu(&info.path, &cfg)?;
+        // Mouse-bridge auto-spawn: the bridge is patient (adb connect +
+        // guest-size retry, pump re-finds the QEMU window), so spawning it
+        // here means it goes live the moment the window/guest appear —
+        // no manual launch, no waiting on the supervisor.
+        let adb_addr = format!("127.0.0.1:{}", cfg.adb_hostfwd_port.unwrap_or(5555));
+        let bridge = if bridge_wanted(&cfg) {
+            spawn_mouse_bridge(&adb_addr, &mut steps)
+        } else {
+            None
+        };
         // Optional bidirectional serial link (socket mode): mirror to the log
         // file ourselves since QEMU isn't writing it in this mode.
         let serial_link: Option<SerialLink> = match cfg.serial_socket_port {
@@ -2006,10 +2029,10 @@ impl AndroidSession {
             );
         }
 
-        let adb_addr = format!("127.0.0.1:{}", cfg.adb_hostfwd_port.unwrap_or(5555));
         Ok(Self {
             cfg,
             child,
+            bridge,
             serial_link,
             serial_diag_sent: false,
             suppress_diag_resend: false,
@@ -2444,6 +2467,13 @@ impl AndroidSession {
     /// Returns the exit status if the process was observed exiting
     /// during those waits, else `None` (a step note records the kill).
     pub fn shutdown(&mut self) -> Option<std::process::ExitStatus> {
+        // Stop the bridge before the guest starts going away: no gestures
+        // in flight against a shutting-down guest; the next launch
+        // auto-spawns its own bridge.
+        if let Some(mut bridge) = self.bridge.take() {
+            let _ = bridge.kill();
+            let _ = bridge.wait();
+        }
         let mut exited = wait_for_exit(&mut self.child, Duration::from_secs(1));
         if exited.is_none() {
             if let Ok(mut qmp) = QmpClient::connect(self.cfg.qmp_port, &mut self.child) {
@@ -2475,6 +2505,80 @@ impl AndroidSession {
             std::thread::sleep(Duration::from_millis(200));
         }
         read_log(&self.serial_log)
+    }
+}
+
+/// Whether a run should auto-spawn the mouse bridge (see
+/// `QemuConfig::bridge`): `Some(true)`/`Some(false)` win; `None`
+/// (default) is auto — on for windowed (`!headless`), off headless.
+fn bridge_wanted(cfg: &QemuConfig) -> bool {
+    match cfg.bridge {
+        Some(true) => true,
+        Some(false) => false,
+        None => !cfg.headless,
+    }
+}
+
+/// Spawn the guest touch-gesture bridge (`scripts/mouse-bridge.ps1`)
+/// alongside QEMU for interactive runs. The bridge is patient by design
+/// (it retries `adb connect` + the guest-size query for up to 300 s and
+/// its pump re-finds the QEMU window), so spawning it here — right
+/// after QEMU — means it goes live the moment the window and guest
+/// appear, with no manual launch. Returns `None` (with a step note)
+/// when the script is missing or the spawn fails; the VM itself is
+/// never affected. The child is killed by `AndroidSession::shutdown`.
+fn spawn_mouse_bridge(adb_serial: &str, steps: &mut Vec<String>) -> Option<Child> {
+    let script = PathBuf::from("scripts/mouse-bridge.ps1");
+    if !script.exists() {
+        steps.push(
+            "mouse-bridge: scripts/mouse-bridge.ps1 not found; skipped \
+             (run from the repo root)"
+                .to_string(),
+        );
+        return None;
+    }
+    let log_path = PathBuf::from("target/mouse-bridge.log");
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let file = match std::fs::File::create(&log_path) {
+        Ok(f) => f,
+        Err(e) => {
+            steps.push(format!(
+                "WARNING: mouse-bridge log {} not creatable ({e}); bridge not started",
+                log_path.display()
+            ));
+            return None;
+        }
+    };
+    // Both streams share one file: try_clone dups the handle (independent
+    // offsets). The bridge's progress goes to stdout (Write-Host); stderr
+    // only carries fatal Write-Error output, so offset collisions are
+    // negligible.
+    let err_file = file.try_clone().ok();
+    let mut cmd = Command::new("powershell");
+    cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(&script)
+        .args(["-AdbSerial", adb_serial])
+        .stdout(std::process::Stdio::from(file))
+        .stderr(match err_file {
+            Some(f) => std::process::Stdio::from(f),
+            None => std::process::Stdio::null(),
+        });
+    apply_no_window(&mut cmd);
+    match cmd.spawn() {
+        Ok(child) => {
+            steps.push(format!(
+                "mouse-bridge: auto-started (pid {}, log {}; --no-bridge disables)",
+                child.id(),
+                log_path.display()
+            ));
+            Some(child)
+        }
+        Err(e) => {
+            steps.push(format!("WARNING: mouse-bridge spawn failed: {e}"));
+            None
+        }
     }
 }
 
@@ -4264,6 +4368,23 @@ pub fn render_command_line(binary: &Path, args: &[String]) -> String {
 mod tests {
     use super::QemuConfig;
     use std::path::PathBuf;
+
+    #[test]
+    fn bridge_wanted_defaults_and_overrides() {
+        // Default (None): auto — windowed on, headless off.
+        let mut cfg = QemuConfig::default();
+        cfg.headless = false;
+        assert!(super::bridge_wanted(&cfg), "windowed default => on");
+        cfg.headless = true;
+        assert!(!super::bridge_wanted(&cfg), "headless default => off");
+        // Explicit flags win over the display mode.
+        cfg.bridge = Some(true);
+        cfg.headless = true;
+        assert!(super::bridge_wanted(&cfg), "--bridge forces on");
+        cfg.bridge = Some(false);
+        cfg.headless = false;
+        assert!(!super::bridge_wanted(&cfg), "--no-bridge forces off");
+    }
 
     #[test]
     fn args_contain_accel_memory_and_qmp() {
