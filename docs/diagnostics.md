@@ -108,8 +108,8 @@ shell redirect is fine here.
 ### Root smaps and maps
 
 The game process is not readable from the unprivileged adb shell
-domain; escalate first. The harness's sequence is `adb root`, wait,
-reconnect (root restarts adbd), and this is the manual equivalent:
+domain; escalate first. The harness's sequence is `adb root`, answer
+poll, reconnect (root restarts adbd; since `f1b8c12`), and this is the manual equivalent:
 
 ```powershell
 adb -s 127.0.0.1:5555 shell pidof com.aniplex.fategrandorder

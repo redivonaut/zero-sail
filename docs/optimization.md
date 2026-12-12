@@ -96,7 +96,8 @@ string (`tcg,thread=multi,tb-size=2048` is one value, per
 - Supervisor summary line verbatim: `waited Xs; sys.boot_completed='…'`
   and the final `boot-android OK` / `NOT COMPLETE` verdict. The
   supervisor clock starts at QEMU spawn and it polls every 10 s after
-  an initial 15 s, so `waited` cross-checks the watcher's
+  an initial 15 s (Phase 1 measurements, pre-patch; since `f1b8c12`
+  the first attempt is at 5 s with 2 s cadence once adbd answers), so `waited` cross-checks the watcher's
   script-start clock rather than replacing it. Note the baseline
   watcher polled at 15 s and Phase 1 uses 5 s: treat differences on
   the order of the poll interval cautiously.
@@ -286,11 +287,25 @@ cargo run --quiet -- boot-android --guest bliss16 --accel tcg --cpu max --memory
 
 The Phase 1/2 record above describes QEMU 11.1.0. A 2026-12-11
 research report ranked the next candidates for getting from the
-~0.7 sampled FPS TCG baseline toward playable. None of the entries
-below is adopted yet (P1 alone tested 2026-12-11, negative) — they are proposals to
+~0.7 sampled FPS TCG baseline toward playable. None of the guest-tuple
+entries below (P1–P9) is adopted yet (P1 alone tested 2026-12-11,
+negative; the harness boot-speedup patch noted next is in tree,
+commit `f1b8c12`) — they are proposals to
 test one variable at a time, in rank order, with the same
 single-variable discipline as Phase 1. Gain figures in the report
 are estimates unless a measurement is cited.
+
+**Harness boot-speedup patch — in tree (`f1b8c12`).** Not a guest-tuple
+candidate (P1–P9 below unchanged): `--no-reinstall` install-skip on an
+operator-asserted persistent disk (`pm path`/package verify still
+runs; `--skip-install` dominates — see
+[snapshots.md](snapshots.md)); boot-poll tightening (first attempt
+15 s → 5 s, 2 s cadence once adbd answers, batched release/model);
+keyguard-dismiss poll replacing the fixed 3 s/2 s sleeps; adb-root
+answer poll; batched `pm path`+`dumpsys` and immersive-seed shells;
+foreground poll inside the first 6 s launch window. Estimated savings
+(estimates, not yet measurements): WHPX spawn→monkey 59 s → ~47–53 s;
+TCG cold −12–25 s; plus install actuals when `--no-reinstall` is used.
 
 The headline item is an upstream QEMU fix merged after 11.1.0:
 commit [`3e985595ce`](https://gitlab.com/qemu-project/qemu/-/commit/3e985595ce6fb3b87021137aa49ea661f0c71eb8)

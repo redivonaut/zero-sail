@@ -2,7 +2,7 @@
 
 Zero Sail captures internal qcow2 VM snapshots (**RAM + device + disk**
 state on the guest's data disk) and can restore one instead of
-cold-booting. There are four flags, all parsed in `src/main.rs` and
+cold-booting. There are five flags, all parsed in `src/main.rs` and
 implemented in `src/supervisor.rs`:
 
 | Flag | Kind | When it acts |
@@ -11,6 +11,7 @@ implemented in `src/supervisor.rs`:
 | `--loadvm <tag>` | QEMU startup arg (`-loadvm <tag>`) | Restores the tagged snapshot instead of cold-booting. Fails fast before spawn if `qemu-img snapshot -l` does not list the tag on the data disk. |
 | `--snapshot-before-shutdown <tag>` | Supervisor hook (no QEMU arg) | `savevm <tag>` just before final shutdown — an end-of-run checkpoint (e.g. post-download state), with no settle wait. |
 | `--skip-install` (`fgo-test` only) | Supervisor hook (no QEMU arg) | Resume mode for `--loadvm`: skips `install-multiple`, the Houdini sfs push/wait, the snapshot-after-boot capture, and the monkey launch, so a restored already-running app (e.g. mid-download) is shepherded by the drive/late phases instead of being killed and relaunched. The restored logcat is preserved to `fgo-logcat-restored.txt` before the usual enlarge+clear, scoping end-of-run classification to the resumed epoch. `pm path` still verifies the package is present in the snapshot. |
+| `--no-reinstall` (`fgo-test` only) | Supervisor hook (no QEMU arg) | Install-skip for an operator-asserted persistent disk: only `adb install-multiple` is skipped — the `pm path`/package-version verify, Houdini push, bridge wait, and monkey launch all still run (unlike `--skip-install`, nothing is resumed). `--skip-install` dominates when both are given. |
 
 Capture uses `savevm` sent as an HMP command over QMP
 (`human-monitor-command`), because the proper QMP snapshot-save is an

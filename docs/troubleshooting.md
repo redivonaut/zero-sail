@@ -97,9 +97,11 @@ evidence is not restated — see
   though the guest display already shows a logo.
 - **Why it is normal:** A logo proves display code ran, not that adbd
   is up. The pass signal is `getprop sys.boot_completed=1` over adb:
-  `wait_boot_completed` polls `adb connect` + that property (first
-  attempt ~15 s, then every 10 s) and tolerates empty replies until
-  then. On Android-x86, adbd-on-TCP itself is only started by the
+  `wait_boot_completed` polls `adb connect` + that property and
+  tolerates empty replies until then (since `f1b8c12`: first attempt
+  5 s, then 2 s cadence once adbd answers, batched release/model;
+  before that it was first attempt ~15 s, then every 10 s). On Android-x86,
+  adbd-on-TCP itself is only started by the
   serial setup commands (see [architecture.md](architecture.md#driving-the-guest)).
 - **Fix/diagnostic:** Wait for `boot_completed`, not the screendump;
   give TCG runs a long `--timeout` (README's snapshot example uses
