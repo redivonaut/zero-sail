@@ -35,7 +35,7 @@ USAGE:
                              [--cdrom P] [--disk P] [--serial-log P]
                              [--screendump P] [--serial-port N] [--append S] [--adb-port N]
                              [--net-device D] [--accel A] [--memory MB]
-                             [--smp N] [--cpu C] [--machine M] [--window]
+                             [--smp N] [--cpu C] [--machine M] [--window] [--no-grab]
                              [--loadvm TAG] [--snapshot-after-boot TAG] [--snapshot-before-shutdown TAG]
                              Boot Android-x86 9 live image headlessly;
                              PASS iff adb reports sys.boot_completed=1
@@ -49,7 +49,7 @@ USAGE:
                              [--kernel P] [--initrd P] [--cdrom P] [--disk P]
                              [--serial-log P] [--serial-port N] [--append S]
                              [--adb-port N] [--net-device D] [--accel A]
-                             [--memory MB] [--smp N] [--cpu C] [--machine M] [--window]
+                             [--memory MB] [--smp N] [--cpu C] [--machine M] [--window] [--no-grab]
                              [--loadvm TAG] [--snapshot-after-boot TAG] [--snapshot-before-shutdown TAG]
                              [--skip-install]
                              Phase 4 discrimination test: install the APK
@@ -59,7 +59,8 @@ USAGE:
                              Default apk-dir: images/fgo/armeabi_v7a.
                              `--guest bliss` uses the BlissOS 15 profile
                              (separate data disk; in-system ARM bridge)
-                             `--window` shows an interactive SDL window
+                             `--window` shows an interactive SDL window; `--no-grab` stops SDL
+                              capturing your pointer (no Ctrl+Alt+G needed)
                              (default is headless + QMP screendumps).
                              `--snapshot-after-boot TAG` captures an internal
                              VM snapshot once booted+settled; `--loadvm TAG`
@@ -85,6 +86,7 @@ With no subcommand, `probe` runs.
 /// Apply the shared `QemuConfig` flags to `cfg` and return it: `--accel`,
 /// `--memory` (MB), `--smp`, `--cpu`, `--machine`, `--audio-device`
 /// (`none` clears it), `--window` (clears `headless` for an SDL window),
+/// `--no-grab` (absolute usb-tablet pointer; SDL won't capture),
 /// `--loadvm`, `--snapshot-after-boot`, `--snapshot-before-shutdown`, and
 /// `--skip-install` (`fgo-test` resume mode; see `QemuConfig::skip_install`).
 /// Scanning starts at `args[1]` (`args[0]` is the subcommand); value flags
@@ -136,6 +138,12 @@ fn parse_config_args(args: &[String], mut cfg: QemuConfig) -> QemuConfig {
                 // SDL window instead of headless display (interactive use;
                 // screendump-driven runs stay the default).
                 cfg.headless = false;
+            }
+            "--no-grab" => {
+                // Absolute usb-tablet pointer + show-cursor: host
+                // cursor never captured by the QEMU window (no
+                // Ctrl+Alt+G release needed).
+                cfg.sdl_grab = false;
             }
             "--loadvm" => {
                 if let Some(v) = next {

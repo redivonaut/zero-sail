@@ -57,6 +57,16 @@ pub struct QemuConfig {
     pub qmp_port: u16,
     /// True: `-display none`. False: `-display sdl` (interactive window).
     pub headless: bool,
+    /// SDL pointer capture (windowed display only): true keeps the
+    /// plain `-display sdl` shape (QEMU captures the pointer for
+    /// the default relative PS/2 mouse; release with Ctrl+Alt+G).
+    /// False (`--no-grab`) emits `-display sdl,show-cursor=on` plus
+    /// an absolute `usb-tablet` pointer instead: SDL does not grab
+    /// relative motion for tablets, so the host cursor moves
+    /// seamlessly in/out of the QEMU window. (QEMU 11.1 has no
+    /// `grab=` display property on SDL or GTK — verified by dummy
+    /// launches failing with "Parameter 'grab' is unexpected".)
+    pub sdl_grab: bool,
     /// Direct kernel boot (Phase 2a): -kernel/-initrd/-append. None = no guest.
     pub kernel: Option<PathBuf>,
     pub initrd: Option<PathBuf>,
@@ -128,6 +138,7 @@ impl Default for QemuConfig {
             smp: 4,
             qmp_port: 4444,
             headless: true,
+            sdl_grab: true,
             kernel: None,
             initrd: None,
             append: None,
@@ -160,7 +171,13 @@ impl QemuConfig {
             "-smp".to_string(),
             self.smp.to_string(),
             "-display".to_string(),
-            if self.headless { "none" } else { "sdl" }.to_string(),
+            if self.headless {
+                "none".to_string()
+            } else if self.sdl_grab {
+                "sdl".to_string()
+            } else {
+                "sdl,show-cursor=on".to_string()
+            },
             // QMP (QEMU Monitor Protocol) over localhost TCP — used
             // later for screendumps, status queries, and shutdown.
             // server=on,wait=off is the modern spelling of server,nowait.
@@ -247,6 +264,18 @@ impl QemuConfig {
                     args.push(format!("{other},audiodev=snd0"));
                 }
             }
+        }
+        if !self.headless && !self.sdl_grab {
+            // Absolute pointer for --no-grab: with a tablet present
+            // SDL uses absolute positioning and never enters the
+            // relative-mouse grab (Ctrl+Alt+G) mode. The tablet
+            // needs a USB host controller on the bus first
+            // (qemu-xhci; dummy-verified: bare usb-tablet fails with
+            // "No 'usb-bus' bus found for device 'usb-tablet'").
+            args.push("-device".to_string());
+            args.push("qemu-xhci".to_string());
+            args.push("-device".to_string());
+            args.push("usb-tablet".to_string());
         }
         args
     }
@@ -2884,6 +2913,40 @@ mod tests {
         assert!(joined.contains("-m 8192"), "args: {joined}");
         assert!(joined.contains("-display sdl"), "args: {joined}");
         assert!(joined.contains(":5555"), "args: {joined}");
+    }
+
+    #[test]
+    fn args_respect_sdl_grab_off() {
+        // --no-grab: no SDL relative-mouse capture. QEMU 11.1 has no
+        // grab= display property (dummy launches reject it), so the
+        // shape is show-cursor + an absolute usb-tablet pointer.
+        let cfg = QemuConfig {
+            headless: false,
+            sdl_grab: false,
+            ..QemuConfig::default()
+        };
+        let joined = cfg.build_args().join(" ");
+        assert!(
+            joined.contains("-display sdl,show-cursor=on"),
+            "args: {joined}"
+        );
+        assert!(joined.contains("-device usb-tablet"), "args: {joined}");
+        // The tablet needs a USB host controller first (bare
+        // usb-tablet fails: "No 'usb-bus' bus found").
+        assert!(joined.contains("-device qemu-xhci"), "args: {joined}");
+        let grabbed = QemuConfig {
+            headless: false,
+            ..QemuConfig::default()
+        };
+        let joined_on = grabbed.build_args().join(" ");
+        assert!(
+            joined_on.contains("-display sdl -qmp"),
+            "args: {joined_on}"
+        );
+        assert!(
+            !joined_on.contains("usb-tablet") && !joined_on.contains("qemu-xhci"),
+            "args: {joined_on}"
+        );
     }
 
     #[test]

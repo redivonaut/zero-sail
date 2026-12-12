@@ -157,6 +157,27 @@ icon, installer, first-run UX) is planned but undecided; see
   collapses its denominator, warns on mixed PNG/PPM bursts, and
   the distinct-frame figure is described as an optimistic
   sampled-frame rate rather than a strict upper bound.
+- **Bliss 16/WHPX retest (2026-12-11):** with
+  `-cpu qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+aes,+pclmulqdq,+f16c,+xsave`
+  (XSAVE exposed, no AVX) under WHPX, Bliss 16 still fails:
+  `ndk_translation` reports "Cannot process signal 4" (SIGILL) at
+  `ConvertF16F32+15`, followed by SIGABRT in the Unity Job.Worker
+  thread ~3 s after Unity init (logcat backtrace). Install succeeded;
+  FGO was not launched/foregrounded. Legacy-XSAVE-only does not rescue
+  VEX F16C under WHPX on this host; Bliss 16 arm64 remains TCG-only
+  here.
+- **`--no-grab` flag (`boot-android`/`fgo-test`, shared parser):**
+  QEMU 11.1 SDL/GTK have no `grab=` display property (dummy launches
+  fail with "Parameter 'grab' is unexpected"), so `--no-grab` instead
+  emits `-display sdl,show-cursor=on` plus `-device qemu-xhci` and
+  `-device usb-tablet` (absolute pointer; SDL does not enter
+  relative-mouse grab mode, so no Ctrl+Alt+G is needed; the xhci
+  controller is required — a bare tablet fails with "No 'usb-bus'
+  bus found", dummy-verified). The default (no flag) is unchanged
+  plain `-display sdl`. Unit-tested (`cargo test` 9/9,
+  `args_respect_sdl_grab_off`), `plan --window --no-grab` verified,
+  and the corrected argument shape live-verified against a dummy
+  QEMU window (stays up, clean stderr).
 - Completed Phase 0–3 and 2c entries in the README Status list
   compressed, keeping the load-bearing findings inline.
 

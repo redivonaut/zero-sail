@@ -126,11 +126,20 @@ game, but it never advances. Evidence (Houdini 9):
 
 - All-thread strace (103 threads, 30 s), `/proc` snapshots, and the
   SEIZE-based PC/stack sampler in `tools/pcdump`.
-- UnityMain spins in a tight loop in Houdini's translation cache (stack
-  returns into libunity/IL2CPP) while Loading/CRI workers sit futex-parked.
-- **Zero** network syscalls and zero file reads during the stall.
-  DNS/connect/TLS to `game.fate-go.jp`/`data.fate-go.jp` works fine from the
-  guest shell; the game's own sockets connect, then are abandoned.
+- UnityMain is phasic, not continuously spinning: early samples spin in Houdini's
+  translation cache (`libtcb`; stack into libunity/IL2CPP), later futex-parked with
+  modest utime growth across drive+late; Loading/CRI workers sit futex-parked.
+- 30 s network-filtered strace (`-e trace=network`): **zero game** network syscalls —
+  UnityChoreographer `recvfrom`s the vsync pipe every ~16.6 ms throughout (vsync
+  plumbing alive). DNS/connect/TLS to `game.fate-go.jp`/`data.fate-go.jp` works from
+  the guest shell; the game's own sockets connect, then are abandoned.
+- File reads (separate evidence, not that trace): `/proc/<pid>/io` `read_bytes`
+  unchanged between stall snapshots (56,090,624 both); `files/data` is empty.
+- Retest 2026-12-11 with enriched SSE
+  (`qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+aes,+pclmulqdq,+x2apic`, WHPX):
+  identical stall — disclaimer frames, then pure-black drive/late frames,
+  VmSize stable ~2.29 GiB, no tombstone. SSE-only CPUID gating ruled out;
+  the `+AVX` variant and the Bliss-Houdini transplant remain queued.
 - Conclusion: a local wait, most consistent with an async-load completion
   signal (futex/atomic) lost under Houdini 9 vs Unity 6000.0.68f1 — a
   translator incompatibility, not a network problem. (Play Asset Delivery
@@ -298,7 +307,7 @@ cargo run -- smoke --window   # same, with an SDL window (Phase 3)
 python scripts/prepare-linux-smoke.py   # fetch tiny Linux guest into images/
 cargo run -- boot-linux       # boot it headless; PASS = serial-log marker seen
 python scripts/prepare-android.py       # fetch Android-x86 9.0-r2 ISO + kernel/initrd
-cargo run -- boot-android     # boot Android headless; PASS = adb sys.boot_completed=1
+cargo run -- boot-android     # boot Android headless; PASS = adb sys.boot_completed=1 ([--window] [--no-grab])
 cargo run -- fgo-test         # Phase 4: install splits from images/fgo/armeabi_v7a,
                               # launch FGO, screendumps + logcat to images/fgo-test/
                               # (--rounds N shortens late observation; default 8)
@@ -308,7 +317,7 @@ python scripts/prepare-strace-guest.py  # fetch in-guest strace tools (+ build
 python scripts/prepare-bliss.py            # Bliss 15.9.2 (Houdini bridge)
 python scripts/prepare-bliss.py --version 16  # Bliss 16.9.7 (ndk_translation)
 cargo run -- boot-android --guest bliss
-cargo run -- fgo-test --guest bliss --rounds 6 --window  # --window: interactive SDL window
+cargo run -- fgo-test --guest bliss --rounds 6 --window  # --window: interactive SDL window; [--no-grab]: no pointer capture/Ctrl+Alt+G
 # Bliss 16 under the default WHPX aborts (ndk_translation F16C check, see
 # Phase 4 results); the known-working form is TCG, which is slow, so allow
 # many rounds:

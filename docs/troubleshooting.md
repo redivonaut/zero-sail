@@ -21,7 +21,12 @@ evidence is not restated — see
 - **Symptom:** Under WHPX, the arm64 bundle aborts with
   `CHECK failed: HostPlatform::kHasF16C`; adding
   `+f16c/+sse4.2/+avx/+xsave` via `-cpu` changes the failure to SIGILL
-  at the F16C convert itself.
+  at the F16C convert itself. Retested 2026-12-11 with
+  `+f16c,+xsave` but **no AVX** (legacy XSAVE only):
+  `ndk_translation: Cannot process signal 4` → SIGABRT in the Unity
+  Job.Worker thread, backtrace at `ConvertF16F32+15` — still SIGILL.
+  Exposing XSAVE without AVX does not rescue the VEX.128 F16C path
+  under WHPX on this host.
 - **Cause:** VEX execution is broken under WHPX on this host — the
   same XSAVE limitation as above (README).
   `libndk_translation` therefore cannot get a working F16C path there.
@@ -99,12 +104,16 @@ evidence is not restated — see
 
 ## Android-x86 Houdini stall signature (zero syscalls)
 
-- **Signature:** Disclaimer → black screen at ~90 s, persisting
-  ≥12 min; taps reach the game but it never advances. UnityMain spins
-  in a tight loop in Houdini's translation cache while
-  Loading/CRI workers sit futex-parked, with **zero network syscalls
-  and zero file reads** in a 30 s all-thread strace — even though
-  DNS/connect/TLS from the guest shell works fine.
+- **Signature:** Disclaimer → black screen at ~90 s, persisting ≥12 min; taps reach
+  the game but it never advances. UnityMain is phasic, not continuously spinning:
+  early samples spin in Houdini's translation cache (`libtcb`) while Loading/CRI
+  workers are futex-parked; a later snapshot shows UnityMain itself futex-parked,
+  with modest utime growth across drive+late. The 30 s network-filtered strace
+  (`-e trace=network`) shows **zero game network syscalls** (UnityChoreographer
+  `recvfrom` on the vsync pipe every ~16.6 ms throughout — vsync plumbing alive);
+  zero file reads is separate evidence, not that trace (`/proc/<pid>/io` `read_bytes`
+  unchanged between stall snapshots, 56,090,624 both; `files/data` empty), even
+  though guest-shell DNS/connect/TLS works fine.
 - **Cause (README conclusion):** A local wait, most consistent with an
   async-load completion signal lost under Houdini 9 vs the game's
   Unity version — a translator incompatibility, not a network problem.

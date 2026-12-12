@@ -215,7 +215,11 @@ the serial-gated diagnostics run, `fgo-pc.txt`,
 `fgo-stall-snapshot.txt`, `fgo-stall-snapshot2.txt`, `fgo-strace.txt`
 (plus possibly pulled translator libs), and `tombstone_00.txt` when
 the game crashed. `boot-android` separately writes its PASS
-screendump to `images/android-boot.png` by default.
+screendump to `images/android-boot.png` by default. Companion files in the default
+`images/fgo-test/` are overwritten every run too — `fgo-logcat.txt`, `fgo-smaps-*.txt`,
+and `fgo-maps-*.txt` included (so README's "2.2 GiB mapped at the Android-x86 stall
+point" has no surviving artifact); use a separate `--screendump-dir` per
+experiment/guest when prior captures must survive.
 
 ## Serial log caveats
 
