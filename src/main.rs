@@ -20,7 +20,7 @@ zero-sail — research prototype: run FGO under QEMU from Rust
 USAGE:
   zero-sail probe [--json]     Hardware/OS probe; recommends a QEMU accelerator
   zero-sail check-qemu         Locate qemu-system-x86_64 and print its version
-  zero-sail plan [--accel A] [--memory MB] [--smp N] [--window] [--vga-device D]
+  zero-sail plan [--accel A] [--memory MB] [--smp N] [--window] [--vga-device D] [--qmp-port N]
                              Print the QEMU command line that would be run (dry run)
   zero-sail smoke [--accel A] [--memory MB] [--smp N]
                              Spawn QEMU (no guest), QMP status check, clean quit
@@ -33,7 +33,7 @@ USAGE:
                              `python scripts/prepare-linux-smoke.py`)
   zero-sail boot-android [--timeout SECS] [--kernel P] [--initrd P]
                              [--cdrom P] [--disk P] [--serial-log P]
-                             [--screendump P] [--serial-port N] [--append S] [--adb-port N]
+                             [--screendump P] [--serial-port N] [--append S] [--adb-port N] [--qmp-port N]
                              [--net-device D] [--accel A] [--memory MB]
                              [--smp N] [--cpu C] [--machine M] [--window] [--vga-device D] [--no-grab]
                              [--loadvm TAG] [--snapshot-after-boot TAG] [--snapshot-before-shutdown TAG]
@@ -48,7 +48,7 @@ USAGE:
   zero-sail fgo-test [--apk-dir DIR] [--timeout SECS] [--screendump-dir DIR]
                              [--kernel P] [--initrd P] [--cdrom P] [--disk P]
                              [--serial-log P] [--serial-port N] [--append S]
-                             [--adb-port N] [--net-device D] [--accel A]
+                             [--adb-port N] [--qmp-port N] [--net-device D] [--accel A]
                              [--memory MB] [--smp N] [--cpu C] [--machine M] [--window] [--vga-device D] [--no-grab]
                              [--loadvm TAG] [--snapshot-after-boot TAG] [--snapshot-before-shutdown TAG]
                              [--skip-install]
@@ -89,6 +89,8 @@ With no subcommand, `probe` runs.
 /// `--vga-device` (device model replacing QEMU's default VGA, e.g.
 /// `virtio-vga-gl` for VirGL; see `QemuConfig::vga_device`),
 /// `--no-grab` (absolute usb-tablet pointer; SDL won't capture),
+/// `--qmp-port` (QMP TCP port on 127.0.0.1, 1..=65535; default 4444 —
+/// give each parallel guest its own port),
 /// `--loadvm`, `--snapshot-after-boot`, `--snapshot-before-shutdown`, and
 /// `--skip-install` (`fgo-test` resume mode; see `QemuConfig::skip_install`).
 /// Scanning starts at `args[1]` (`args[0]` is the subcommand); value flags
@@ -127,6 +129,16 @@ fn parse_config_args(args: &[String], mut cfg: QemuConfig) -> QemuConfig {
             "--smp" => {
                 if let Some(v) = next {
                     cfg.smp = v.parse().unwrap_or(cfg.smp);
+                }
+                i += 1;
+            }
+            "--qmp-port" => {
+                if let Some(v) = next {
+                    cfg.qmp_port = v
+                        .parse()
+                        .ok()
+                        .filter(|p| *p != 0)
+                        .unwrap_or(cfg.qmp_port);
                 }
                 i += 1;
             }
@@ -714,5 +726,24 @@ mod tests {
         );
         assert!(!cfg.skip_install);
         assert_eq!(cfg.loadvm.as_deref(), Some("tag1"));
+    }
+
+    #[test]
+    fn qmp_port_parses_and_defaults() {
+        let cfg = parse_config_args(
+            &argv(&["plan", "--qmp-port", "4445"]),
+            QemuConfig::default(),
+        );
+        assert_eq!(cfg.qmp_port, 4445);
+        for a in [
+            argv(&["plan"]),
+            argv(&["plan", "--qmp-port"]),
+            argv(&["plan", "--qmp-port", "0"]),
+            argv(&["plan", "--qmp-port", "70000"]),
+            argv(&["plan", "--qmp-port", "abc"]),
+        ] {
+            let cfg = parse_config_args(&a, QemuConfig::default());
+            assert_eq!(cfg.qmp_port, 4444, "argv: {a:?}");
+        }
     }
 }

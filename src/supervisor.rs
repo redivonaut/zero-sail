@@ -1061,6 +1061,7 @@ pub const DATA_FORMAT_MARKER: &str = "ZERO-SAIL-DATA-FORMATTED";
 fn format_data_disk(
     qemu_binary: &Path,
     accel: &str,
+    qmp_port: u16,
     disk: &Path,
 ) -> Result<String, Box<dyn std::error::Error>> {
     let kernel = PathBuf::from("images/vmlinuz-virt");
@@ -1085,6 +1086,7 @@ fn format_data_disk(
         accel: accel.to_string(),
         memory_mb: 1024,
         smp: 2,
+        qmp_port,
         kernel: Some(kernel),
         initrd: Some(initrd),
         append: Some("console=ttyS0 panic=-1 zero-sail-format-data".to_string()),
@@ -1507,7 +1509,7 @@ impl AndroidSession {
                         "data disk {} has no ext4 superblock; formatting it for DATA= persistence (Alpine formatter guest)",
                         disk.display()
                     ));
-                    match format_data_disk(&info.path, &cfg.accel, &disk) {
+                    match format_data_disk(&info.path, &cfg.accel, cfg.qmp_port, &disk) {
                         Ok(msg) => steps.push(msg),
                         Err(e) => {
                             return Err(format!(
