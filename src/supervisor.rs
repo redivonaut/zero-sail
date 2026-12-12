@@ -2696,6 +2696,32 @@ pub fn run_fgo_test(
         s.steps
             .push(format!("immersive_mode_confirmations=confirmed seeded (verify: {verify})"));
     }
+    // Pre-seed the default HOME activity so a fresh DATA disk does not pop
+    // the "Select a Home app" ResolverActivity picker (Launcher3QuickStep
+    // vs Taskbar, both HOME candidates at priority 0 in the Android-x86 9
+    // image) over the monkey launch. Pie-era mechanism (AOSP
+    // android-9.0.0_r1 PackageManagerShellCommand#runSetHomeActivity):
+    // `pm set-home-activity [--user USER_ID] <component>` writes the
+    // preferred-activity record for MAIN+HOME; RoleManager/`cmd role` only
+    // exists from Android 10 and there is no `default_home_app` secure
+    // setting on Pie. Component verified in the staged system image
+    // (/system/priv-app/Launcher3QuickStep/Launcher3QuickStep.apk manifest):
+    // com.android.launcher3/.Launcher. One batched shell call probes and
+    // acts guest-side: it only sets home when launcher3 is a HOME candidate
+    // AND (the resolver is foreground OR `pm resolve-activity --brief` does
+    // not report isDefault=true), so a guest with a different/default home
+    // (Bliss) is left untouched and a failed validation is only step-logged.
+    // An already-visible picker is dismissed with BACK (coordinate-free,
+    // pre-monkey only). Best-effort: failures are logged, never fatal.
+    if let Some(out) = s.adb_shell(
+        "f=$(dumpsys window windows 2>/dev/null | grep mCurrentFocus); echo \"focus=$f\"; r=$(pm resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null); echo \"resolve=$r\"; q=$(pm query-activities --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null); echo \"homeq=$q\"; case \"$q\" in *com.android.launcher3/.Launcher*) cand=yes;; *) cand=no;; esac; echo \"launcher3-home-candidate=$cand\"; case \"$f$r\" in *ResolverActivity*) act=dismiss;; *isDefault=true*) act=noop;; *) act=set;; esac; if [ \"$cand\" = yes ] && [ \"$act\" != noop ]; then echo \"sethome=$(pm set-home-activity com.android.launcher3/.Launcher 2>&1)\"; fi; if [ \"$act\" = dismiss ]; then input keyevent 4; echo dismissed-resolver-via-back; fi",
+        Duration::from_secs(20),
+    ) {
+        let flat = out.trim().replace('\n', " ");
+        if !flat.is_empty() {
+            s.steps.push(format!("home picker pre-seed: {flat}"));
+        }
+    }
     // Unlock again right before launch (keyguard re-locks during install).
     let _ = s.adb_shell(
         "wm dismiss-keyguard; input keyevent 82; input swipe 512 720 512 250 400",
