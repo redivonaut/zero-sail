@@ -15,6 +15,16 @@ evidence is not restated — see
 - **Fix:** Keep the default `-cpu qemu64` (no XSAVE exposure) for
   `boot-android`/`fgo-test`. Use `cargo run -- plan` to inspect the
   exact command line before overriding `--cpu`.
+- **Update 2026-12-11:** Upstream QEMU merged XSAVE-state /
+  CPUID[0xD] reporting fixes after 11.1.0 (commits `3e985595ce`,
+  `b63d6420ad`) which reportedly resolve `failed to get xsave
+  state` — see issues
+  [#5031](https://gitlab.com/qemu-project/qemu/-/work_items/5031)
+  and [#4196](https://gitlab.com/qemu-project/qemu/-/work_items/4196).
+  The candidate to test is a post-fix Windows build (Weil
+  12.0.0-rc3 / master builds) via `ZERO_SAIL_QEMU`; local
+  verification is pending. The failure signatures above remain the
+  recorded behaviour of QEMU 11.1.0 on this host.
 
 ## `ndk_translation` kHasF16C abort, and SIGILL with VEX (Bliss 16)
 

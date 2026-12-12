@@ -282,6 +282,76 @@ cargo run --quiet -- boot-android --guest bliss16 --accel tcg --cpu max --memory
 cargo run --quiet -- boot-android --guest bliss16 --accel tcg --cpu max --memory 8192 --smp 8 --timeout 300 --loadvm bliss16-tcg-max-smp8-8192-q35
 ```
 
+## Post-matrix candidates: path to playable (2026-12-11 research)
+
+The Phase 1/2 record above describes QEMU 11.1.0. A 2026-12-11
+research report ranked the next candidates for getting from the
+~0.7 sampled FPS TCG baseline toward playable. None of the entries
+below is adopted or locally measured yet — they are proposals to
+test one variable at a time, in rank order, with the same
+single-variable discipline as Phase 1. Gain figures in the report
+are estimates unless a measurement is cited.
+
+The headline item is an upstream QEMU fix merged after 11.1.0:
+commit [`3e985595ce`](https://gitlab.com/qemu-project/qemu/-/commit/3e985595ce6fb3b87021137aa49ea661f0c71eb8)
+(WHPX XSAVE-state error handling) and commit
+[`b63d6420ad`](https://gitlab.com/qemu-project/qemu/-/commit/b63d6420ad98510ff5bdb34ca0e83d7a29bb6719)
+(dynamic CPUID[0xD] EBX forwarding). Issue
+[#5031](https://gitlab.com/qemu-project/qemu/-/work_items/5031)
+reports that backporting both made `failed to get xsave state`
+disappear on an Intel host running 11.1.3; issue
+[#4196](https://gitlab.com/qemu-project/qemu/-/work_items/4196),
+filed against 11.1.0, is the XSAVE buffer-length mismatch. Issue
+[#4385](https://gitlab.com/qemu-project/qemu/-/work_items/4385)
+(AMD VP-exit-4) reportedly persisted on `q35` machine type across
+upstream WHPX patches. These are upstream reports under
+verification here — P1 below is a candidate to test, not an
+established or locally verified fix.
+
+| # | Candidate | Mechanism (one line) | Status |
+|---|---|---|---|
+| P1 | Post-fix QEMU binary via `ZERO_SAIL_QEMU` for Bliss16 WHPX + F16C | The two commits above fix WHPX XSAVE get/set and CPUID[0xD] size reporting that make XSAVE/VEX models fail on 11.1.0–11.1.3; if Hyper-V then delivers the VEX F16C convert, `libndk_translation`'s hard `kHasF16C` check passes *and executes*. | Candidate under verification (upstream-reported; local test pending, not locally verified). No code change — `locate_qemu()` already honors `ZERO_SAIL_QEMU`; use a post-fix Windows master build (Weil 12.0.0-rc3) in a separate dir, binary as the only variable, and do not `--loadvm` old snapshots under the new binary. |
+| P2 | Runtime `wm size`/`wm density` downscale on TCG snapshots | SwiftShader rasterization, SurfaceFlinger composition, and screendump cost scale with framebuffer pixels; supervisor taps are fractions of the runtime size, so the harness keeps driving correctly, and the tuple is unchanged so snapshots stay valid. | Untried on a restored session; plausibly 1.5–2.5× render-bound gain *(est., unmeasured)* at 640×480 vs 1024×768 — iteration speed on TCG, not playability alone. Treat as a per-boot runtime setting (override persistence across reboot unverified) and reapply after restore. |
+| P3 | Bliss `ANGLE=1` append | Bliss cmdline docs: `nomodeset ANGLE=1` or `HWACCEL=0 ANGLE=1` in a VM selects SwiftShader-Vulkan via ANGLE (SwANGLE) instead of the legacy SwiftShader EGL fork. | Untried; append-only (no code change) but needs a cold boot, so the login snapshot cannot be reused. Unknown sign/magnitude *(no perf data found)* — falsify cheaply and verify the renderer actually changed (`dumpsys SurfaceFlinger` / `ro.hardware.egl`). |
+| P4 | VirGL `virtio-vga-gl` + `HWC=drm_minigbm`/`GRALLOC=minigbm_arcvm` | Guest Mesa virgl forwards GLES to the host `libvirglrenderer`/ANGLE GPU (the research report notes the host DLLs are present in the installed QEMU), removing SwiftShader from the guest CPU path; needs modeset, so drop `nomodeset HWACCEL=0`, plus `video=<res>` in the append. | Not yet implemented: the supervisor has no VGA/display-GL option (`build_args` offers only `none`/`sdl` display), so this needs new `--vga-device`-style plumbing (`-device virtio-vga-gl,edid=on -display sdl,gl=on`). Distinct from the wedged `drmfb`+`gbm` on std VGA — here a real DRM device exists. QMP screendump of a GL surface is unverified. |
+| P5 | TCG `tb-size=2048`, separately `--smp 8`, as sustained-FPS single variables | `tb-size=2048` delays full TB-cache flush/retranslation of hot Unity+`ndk_translation` code; `--smp 8` gives job/render workers more vCPUs. Boot time is not the metric (Phase 1 E3/E1 already boot slower — see the results table above). | Untried for *sustained* FPS; modest at best *(est. 0–50%)* and each is a tuple change that invalidates snapshots, so only after P2/P3. Never combine the two. |
+| P6 | Bridge-version identification props | Query Bliss15's in-system Houdini version (`ro.dalvik.vm.native.bridge` / logcat `Found … libhoudini.so`) and Bliss16's `ro.ndk_translation.version` to select the correct transplant candidate. | Diagnostic only, trivial cost — grab during any scheduled run; Bliss15's Houdini version is currently unrecorded locally. De-risks P7. |
+| P7 | Houdini 13 transplant into Bliss16 | Intel Houdini 13.0.0a (WSA13, `wsa-13` branch) replaces `libndk_translation` and has no documented F16C requirement, avoiding the F16C gate entirely; needs props + binfmt_misc registration and a repacked/overlay system image (Bliss `system.sfs` is read-only). | Licensing-gated — do not bundle or commit the blobs; treated like the user-local `houdini9_y.sfs` precedent at most, and there is no official endpoint for Houdini 13. Maintainer decision required before this leaves the documented-option state; staged smoke test (Houdini loads, test binary runs) before any FGO attempt. |
+| P8 | `-accel whpx,ssd=off` on any working WHPX route | Disabling WHPX's separate security domain gives a significant MMIO performance increase (QEMU WHPX doc); software-rendered framebuffers are MMIO-heavy. | Trivial once a WHPX route renders — test as a single variable on the first working WHPX config. Security tradeoff (a Hyper-V mitigation switched off) must be recorded; acceptable only as a documented local research-VM setting. |
+| P9 | `--machine pc` probe for WHPX F16C on the old binary | QEMU's WHPX quick-start uses `-M pc` while the local default is `q35`; XSAVE handling is accel-level, not chipset-level, so the prior is low. | Low prior *(est. <10%)*; a one-flag cold test worth running only if P1 is unavailable. Issue #4385 persisting on `q35` argues machine type is not the lever. |
+
+### Confirmed dead ends (do not retry)
+
+- **`icount` for FPS** — system emulation falls back to
+  single-threaded round-robin under `-icount` per QEMU's MTTCG
+  design doc; it is a determinism tool that costs wall-clock speed.
+  Source: https://www.qemu.org/docs/master/devel/multi-thread-tcg.html
+- **Explicit `thread=multi`** — already the default for x86_64
+  TCG (same doc; also Phase 1 E3 above). No-op.
+- **qemu-3dfx** — Glide/Mesa passthrough patching QEMU ≤9.2 for
+  *Windows* guests with guest-side DLL wrappers; the Android
+  mechanism is upstream `virtio-vga-gl` + guest Mesa virgl (P4).
+- **BlissOS 14 on Windows QEMU** — Bliss's own QEMU guide says it
+  will not work due to the lack of software rendering on Bliss 14;
+  no newer sourced contradicting evidence was found.
+  Source: https://docs.blissos.org/installation/install-in-a-virtual-machine/install-in-qemu/
+- **BlissOS 17 as an alternative guest** — the SourceForge
+  `BlissOS17/` folders are empty placeholders (0 downloads), so
+  there is no image to boot. (BlissOS 20 exists only as a tablet
+  OTA zip, not this harness's ISO/direct-kernel layout — watch
+  item only.)
+- **More F16C feature-subset permutations on QEMU 11.1.0** —
+  locally proven SIGILL with `+f16c,+xsave` (no AVX) and with AVX;
+  retesting subsets on the old binary is confounded. Change the
+  binary (P1) or avoid the path (P7) instead of reshuffling flags.
+- **`HWC=drmfb GRALLOC=gbm` on std VGA** — local boot wedge with
+  no DRM device present; the documented DRM pairings need an
+  actual DRM device (P4).
+- **`dumpsys gfxinfo` as FPS evidence** — locally established
+  undercount of Unity's surface (see
+  [diagnostics.md](diagnostics.md)); use `scripts/measure-fps.py`
+  bursts on animated screens only.
+
 ## Risks and notes
 
 - **Never run two guests concurrently.** Every run binds QMP
