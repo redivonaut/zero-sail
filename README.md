@@ -81,7 +81,7 @@ dialog (1.37 GB) → title → login/tutorial.
 |---|---|---|---|---|
 | Android-x86 9.0-r2 | armeabi-v7a | WHPX | Disclaimer (Rank A) | Post-disclaimer stall, see below |
 | Bliss 15.9.2 (Android 12) | armeabi-v7a | WHPX | Download complete (Rank C+) | Title-load crash: 32-bit VA exhaustion |
-| Bliss 15.9.2 | arm64-v8a | WHPX, enriched default `-cpu` (see Bliss 15 below) | Battle entered + combat resolved (Rank EX, 2026-12-11 r4) | Bare `qemu64` dies instantly (`0xdead0000`) |
+| Bliss 15.9.2 | arm64-v8a | WHPX, enriched default `-cpu` (see Bliss 15 below) | Battle entered + combat resolved (Rank EX, 2026-12-11 r4; attack-animation 8.83 FPS period-avg r5, 2026-12-11 evening) | Bare `qemu64` dies instantly (`0xdead0000`); VirGL arm64 r1 never launched (optimization.md P4) |
 | Bliss 16.9.7 (Android 13) | arm64-v8a | WHPX | Installs only | `ndk_translation` F16C check; SIGILL if VEX exposed |
 | Bliss 16.9.7 | arm64-v8a | TCG, `-cpu max` | Login reached — tutorial flow to `BattleScene` setup (Rank B title rendered + Rank D login) | TCG load times (~15 min title LOADING); WHPX arm64 blocked upstream |
 
@@ -322,6 +322,24 @@ median 30.57 FPS col2 / 28.65 col3, period ~28.4 FPS; census
 resolved (**Rank EX**, beyond Rank D). Post-download checkpoint
 saved: `images/checkpoints/bliss-data-post-download-arm64-r4.qcow2`
 (sha256 `09FBD886...7927` MATCH, as recorded).
+**Evening attack-animation check (2026-12-11, r5/r6):** SF
+`--latency` BLAST tail-40, window proven by pre/post screencaps
+(card-burst → 3rd Attack Arts; enemy HP delta) — r5 period-avg
+**8.83 FPS (113.2 ms)**, tail-median 13.10 FPS (76.3 ms),
+full-window median 18.3 FPS; r6 same-session baseline anim@800
+period 7.34 FPS (136.2 ms) / median 11.46 FPS (87.2 ms). Zero
+frames ≤20 ms in the animation window (never exceeds the cap
+during combat); dwell stays 30.57 FPS. Raster/CPU-bound during
+effects, not vsync-cap-bound. **VirGL arm64 r1 (2026-12-11
+evening; `GRALLOC=minigbm`, `HWC=drm_minigbm`, `video=1280x720`)
+— NEVER-LAUNCHED:** Unity hardware-warning → "Unable to
+initialize the Unity Engine Graphics API"; 52× `SET_SCANOUT`
+(ctrl `0x103` / error `0x1203`; same root-cause family as the
+ARM32 hang, error-exit manifestation); supervisor VNC+QMP
+screendumps all failed (0 frames; driver adb screencaps worked);
+QEMU exited `0xc0000005` (access violation) at end. Falsifies the simple
+"drop `_arcvm`" fix (see [optimization.md P4](docs/optimization.md)).
+Next candidate V2 `HWC=drmfb` is prepped temp-only, not run.
 
 ### Bliss 16 — x86_64 guest; arm64 bundle needs TCG on this host
 
