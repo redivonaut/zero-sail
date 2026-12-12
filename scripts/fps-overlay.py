@@ -7,6 +7,8 @@ each frame, and shows a sliding-window estimate in a small
 always-on-top window: sampled frame-change rate, distinct-hash rate,
 effective sampling rate, per-dump durations, PNG/PPM counts, and QMP
 guest status. ``--no-window`` prints the same stats to the console.
+``--title-only`` creates no window at all: it logs stats to stderr
+and writes the live FPS~ into the QEMU window title instead.
 
 This is a framebuffer-*change* estimate from sampled screendumps, not
 a renderer-reported FPS: it is capped by the sampling interval, it
@@ -24,6 +26,7 @@ the guest. Closing the window or Ctrl-C disconnects.
 Usage:
     python scripts/fps-overlay.py [--port 4444] [--interval 0.25]
                                   [--window-seconds 10] [--no-window]
+                                  [--title-only | --integrate]
 """
 
 import argparse
@@ -947,6 +950,108 @@ def run_integrated(args, stats_queue, stop):
     return 0
 
 
+def run_title_only(args, stats_queue, stop):
+    """No-window FPS~ in the QEMU title bar; stats to stderr.
+
+    Creates no Tk/panel window at all, so nothing can cover the
+    QEMU window or intercept its input. Reuses the QMP sampler
+    (worker) and --integrate's title text/capture/restore logic;
+    the original title is restored on Ctrl-C/Esc-in-terminal,
+    QMP error, or any other exit. Esc is read only from the
+    launching terminal's stdin (when it is a TTY), never polled
+    globally, so Esc inside the guest cannot stop the overlay.
+    """
+    print(
+        "Zero Sail FPS overlay (title-only): no window; FPS~ to the "
+        f"QEMU title bar, stats on stderr, cap {1.0 / args.interval:.2f}/s. "
+        "Ctrl-C (or Esc in this terminal) to stop.",
+        file=sys.stderr, flush=True,
+    )
+    try:
+        import msvcrt
+    except ImportError:
+        msvcrt = None
+    state = {"title_hwnd": None, "title0": None, "last_title": None,
+             "last_find": 0.0}
+
+    def restore_title():
+        if state["title_hwnd"] and state["title0"] is not None:
+            set_window_title(state["title_hwnd"], state["title0"])
+
+    def track_window():
+        # As in --integrate: capture this window's pristine title
+        # (healing a stale FPS~ left by a killed overlay), restore
+        # the previous window's title if QEMU was replaced, and
+        # re-find at most once a second.
+        now = time.monotonic()
+        if state["last_find"] and now - state["last_find"] < 1.0:
+            return
+        state["last_find"] = now
+        try:
+            hwnd = find_qemu_window()
+        except Exception:
+            return
+        if not hwnd or hwnd == state["title_hwnd"]:
+            return
+        if state["title_hwnd"] is not None and state["title0"] is not None:
+            restore_title()
+        state["title_hwnd"] = hwnd
+        found_title = _window_title(hwnd)
+        state["title0"] = (
+            "QEMU" if "FPS~" in found_title else found_title
+        )
+        state["last_title"] = None
+        print(
+            f"title-only: QEMU title0={state['title0']!r}",
+            file=sys.stderr, flush=True,
+        )
+
+    try:
+        while not stop.is_set():
+            if (msvcrt is not None and sys.stdin is not None
+                    and sys.stdin.isatty() and msvcrt.kbhit()):
+                key = msvcrt.getwch()
+                if key == "\x1b":
+                    print("title-only: Esc; restoring title",
+                          file=sys.stderr, flush=True)
+                    return 0
+                if key == "\x03":
+                    return 130
+            track_window()
+            try:
+                latest = stats_queue.get(timeout=0.25)
+            except queue.Empty:
+                continue
+            try:
+                while True:
+                    latest = stats_queue.get_nowait()
+            except queue.Empty:
+                pass
+            if "error" in latest:
+                print(f"error: {latest['error']}",
+                      file=sys.stderr, flush=True)
+                return 1
+            print(format_stats(latest, args.interval),
+                  file=sys.stderr, flush=True)
+            if latest["ready"] and state["title_hwnd"]:
+                title_text = (
+                    f"QEMU — FPS~{latest['changed_rate']:.1f} "
+                    "(sampled, Zero Sail)"
+                )
+                # Skip SetWindowTextW when 1-decimal text unchanged
+                # (same de-dup as --integrate).
+                if title_text != state["last_title"]:
+                    state["last_title"] = title_text
+                    set_window_title(state["title_hwnd"], title_text)
+    except KeyboardInterrupt:
+        stop.set()
+        return 130
+    finally:
+        restore_title()
+        stop.set()
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=4444,
@@ -963,6 +1068,10 @@ def main(argv=None):
     parser.add_argument("--no-window", action="store_true",
                         help="print stats to the console instead of "
                              "showing the overlay window")
+    parser.add_argument("--title-only", action="store_true",
+                        help="no window at all: log stats to stderr "
+                             "and write live FPS~ into the QEMU window "
+                             "title only (restored on exit)")
     parser.add_argument("--corner", default="top-right",
                         choices=["top-left", "top-right", "bottom-left",
                                  "bottom-right"],
@@ -1007,6 +1116,9 @@ def main(argv=None):
         parser.error("--panel-width must be between 260 and 1200")
     if not 170 <= args.panel_height <= 1200:
         parser.error("--panel-height must be between 170 and 1200")
+    if args.title_only and (args.integrate or args.no_window):
+        parser.error("--title-only cannot be combined with "
+                     "--integrate or --no-window")
     # Integrated mode aligns the panel to the QEMU window, so the
     # console window would sit next to it for the whole run; hide it
     # by default there (before the worker thread and any Tk window
@@ -1023,6 +1135,8 @@ def main(argv=None):
         target=worker, args=(args, stats_queue, stop), daemon=True
     )
     thread.start()
+    if args.title_only:
+        return run_title_only(args, stats_queue, stop)
     if args.integrate:
         return run_integrated(args, stats_queue, stop)
     if args.no_window:
