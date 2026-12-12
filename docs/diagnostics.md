@@ -259,6 +259,13 @@ multi-GiB state). Only connect between supervisor operations, keep
 the external session short-lived, and disconnect promptly; never
 race a supervisor screendump you can see landing in `fgo-test/`.
 
+Under a VirGL/GL display (`sdl,gl=on`; optimization.md P4) QMP
+`screendump` is likely black — do not judge frames or FPS hashes
+from QMP there; judge by the `--window` framebuffer + `adb screencap`
+(see [Manual captures](#manual-captures-over-adb)). Research finding
+2026-12-11; the harness's `--vga-device` plumbing can emit such a
+device, but only windowed (`sdl,gl=on`) shapes build today.
+
 ## Measuring FPS (and why gfxinfo lies here)
 
 The short version of the caveat is in

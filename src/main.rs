@@ -51,7 +51,7 @@ USAGE:
                              [--adb-port N] [--qmp-port N] [--net-device D] [--accel A]
                              [--memory MB] [--smp N] [--cpu C] [--machine M] [--window] [--vga-device D] [--no-grab]
                              [--loadvm TAG] [--snapshot-after-boot TAG] [--snapshot-before-shutdown TAG]
-                             [--skip-install]
+                             [--skip-install] [--no-reinstall]
                              Phase 4 discrimination test: install the APK
                              splits in DIR (extracted from the user's .xapk)
                              with adb install-multiple, launch FGO, capture
@@ -78,6 +78,12 @@ USAGE:
                              installed/running in the snapshot; skips
                              install-multiple, the Houdini push/wait, the
                              snapshot-after-boot capture, restored-logcat preserve+clear, and the monkey launch).
+                             `--no-reinstall` skips only install-multiple on
+                             a cold/restored boot whose persistent disk the
+                             operator asserts already has the splits (pm
+                             path + package version are still verified; the
+                             Houdini push, bridge wait, and monkey launch
+                             still run; default off — see QemuConfig::no_reinstall).
   zero-sail help               This text
 
 With no subcommand, `probe` runs.
@@ -91,8 +97,11 @@ With no subcommand, `probe` runs.
 /// `--no-grab` (absolute usb-tablet pointer; SDL won't capture),
 /// `--qmp-port` (QMP TCP port on 127.0.0.1, 1..=65535; default 4444 —
 /// give each parallel guest its own port),
-/// `--loadvm`, `--snapshot-after-boot`, `--snapshot-before-shutdown`, and
-/// `--skip-install` (`fgo-test` resume mode; see `QemuConfig::skip_install`).
+/// `--loadvm`, `--snapshot-after-boot`, `--snapshot-before-shutdown`,
+/// `--skip-install` (`fgo-test` resume mode; see
+/// `QemuConfig::skip_install`), and `--no-reinstall` (`fgo-test` install
+/// skip on an operator-asserted persistent disk; see
+/// `QemuConfig::no_reinstall`).
 /// Scanning starts at `args[1]` (`args[0]` is the subcommand); value flags
 /// consume the following arg, and a missing or unparseable numeric value
 /// leaves the current setting unchanged. Unknown flags are ignored
@@ -187,6 +196,11 @@ fn parse_config_args(args: &[String], mut cfg: QemuConfig) -> QemuConfig {
                 // fgo-test resume mode (see QemuConfig::skip_install):
                 // supervisor-side only, takes no value, emits no QEMU arg.
                 cfg.skip_install = true;
+            }
+            "--no-reinstall" => {
+                // fgo-test install skip (see QemuConfig::no_reinstall):
+                // supervisor-side only, takes no value, emits no QEMU arg.
+                cfg.no_reinstall = true;
             }
             _ => {}
         }
@@ -651,11 +665,12 @@ fn main() -> ExitCode {
                     }
                 }
                 Err(e) => {
-                    if cfg.skip_install {
-                        // Resume mode never reads the APKs; a missing/unreadable
-                        // apk-dir must not fail a snapshot resume pre-spawn.
+                    if cfg.skip_install || cfg.no_reinstall {
+                        // Resume/no-reinstall modes never install from the
+                        // APKs; a missing/unreadable apk-dir must not fail
+                        // the run pre-spawn.
                         eprintln!(
-                            "note: --skip-install resume ignores apk dir {} ({e})",
+                            "note: --skip-install/--no-reinstall ignores apk dir {} ({e})",
                             apk_dir.display()
                         );
                     } else {
@@ -726,6 +741,21 @@ mod tests {
         );
         assert!(!cfg.skip_install);
         assert_eq!(cfg.loadvm.as_deref(), Some("tag1"));
+    }
+
+    #[test]
+    fn no_reinstall_parses_in_any_position() {
+        for a in [
+            vec!["fgo-test", "--no-reinstall"],
+            vec!["fgo-test", "--guest", "bliss", "--no-reinstall"],
+            vec!["fgo-test", "--no-reinstall", "--loadvm", "tag1"],
+        ] {
+            let cfg = parse_config_args(&argv(&a), QemuConfig::default());
+            assert!(cfg.no_reinstall, "argv: {a:?}");
+            assert!(!cfg.skip_install, "argv: {a:?}");
+        }
+        let cfg = parse_config_args(&argv(&["fgo-test"]), QemuConfig::default());
+        assert!(!cfg.no_reinstall);
     }
 
     #[test]

@@ -141,6 +141,18 @@ pub struct QemuConfig {
     /// and cleared so end-of-run classification scans only the resumed
     /// epoch. Supervisor-side only: never emits a QEMU arg.
     pub skip_install: bool,
+    /// `fgo-test` only: the operator asserts this guest's persistent
+    /// DATA disk already has the FGO splits installed (e.g. a prior
+    /// run on the same disk), so skip `adb install-multiple` and go
+    /// straight to the `pm path` + package-version verification below.
+    /// Unlike `skip_install` (snapshot resume), everything else still
+    /// runs: the Houdini push, the nativebridge-ready wait, the logcat
+    /// enlarge+clear, and the monkey launch — the game is relaunched
+    /// fresh on a cold-booted (or restored) guest. Default off; using
+    /// it against a disk whose installed splits are stale/absent fails
+    /// the `pm path` verification instead of silently installing.
+    /// Supervisor-side only: never emits a QEMU arg.
+    pub no_reinstall: bool,
 }
 
 impl Default for QemuConfig {
@@ -170,6 +182,7 @@ impl Default for QemuConfig {
             snapshot_after_boot: None,
             snapshot_before_shutdown: None,
             skip_install: false,
+            no_reinstall: false,
         }
     }
 }
@@ -1588,15 +1601,22 @@ impl AndroidSession {
     /// The deadline is `start + timeout` (start was stamped at spawn, so
     /// the budget includes spawn/settle time already spent). Each loop
     /// pumps the serial socket (diag batch on first prompt, resent every
-    /// 60 s via `pump_serial`); adb attempts begin 15 s after start and
-    /// repeat every 10 s (`connect`, then `getprop`), recording the
-    /// release/model props on success. Without an adb binary it only
-    /// pumps serial until the deadline/exit and returns false.
+    /// 60 s via `pump_serial`); adb attempts begin 5 s after start.
+    /// Until adbd answers a shell command they repeat every 5 s
+    /// (`connect`, then `getprop`); once a `getprop` returns (even
+    /// empty), adbd is answering, so polls tighten to every 2 s and
+    /// skip the redundant `connect` until an answer is lost again.
+    /// The cadence is measured from the end of each attempt, so a slow
+    /// attempt (5 s timeouts against a still-dead guest) cannot storm.
+    /// On success the release/model props are fetched in one batched
+    /// shell call. Without an adb binary it only pumps serial until
+    /// the deadline/exit and returns false.
     pub fn wait_boot_completed(&mut self, timeout: Duration) -> bool {
         let deadline = self.start + timeout;
         let adb_bin = self.adb.clone();
         if let Some(adb_bin) = &adb_bin {
-            let mut next_attempt = self.start + Duration::from_secs(15);
+            let mut next_attempt = self.start + Duration::from_secs(5);
+            let mut adbd_answered = false;
             while Instant::now() < deadline {
                 self.pump_serial();
                 if let Ok(Some(status)) = self.child.try_wait() {
@@ -1604,43 +1624,49 @@ impl AndroidSession {
                     break;
                 }
                 if Instant::now() >= next_attempt {
-                    let _ = adb_run(
-                        adb_bin,
-                        &["connect", &self.adb_addr],
-                        Duration::from_secs(5),
-                    );
-                    if let Some(prop) = adb_run(
+                    if !adbd_answered {
+                        let _ = adb_run(
+                            adb_bin,
+                            &["connect", &self.adb_addr],
+                            Duration::from_secs(5),
+                        );
+                    }
+                    let prop = adb_run(
                         adb_bin,
                         &["-s", &self.adb_addr, "shell", "getprop", "sys.boot_completed"],
                         Duration::from_secs(5),
-                    ) {
+                    );
+                    // Any returned output (even empty) means adbd
+                    // answered a shell command; only then is the
+                    // tighter cadence (and skipping `connect`) safe.
+                    adbd_answered = prop.is_some();
+                    if let Some(prop) = prop {
                         self.last_prop = prop.trim().to_string();
                         if self.last_prop == "1" {
                             self.boot_completed = true;
-                            self.release = adb_run(
+                            let rel_model = adb_run(
                                 adb_bin,
                                 &[
                                     "-s",
                                     &self.adb_addr,
                                     "shell",
-                                    "getprop",
-                                    "ro.build.version.release",
+                                    "getprop ro.build.version.release; getprop ro.product.model",
                                 ],
                                 Duration::from_secs(5),
                             )
-                            .map(|s| s.trim().to_string())
                             .unwrap_or_default();
-                            self.model = adb_run(
-                                adb_bin,
-                                &["-s", &self.adb_addr, "shell", "getprop", "ro.product.model"],
-                                Duration::from_secs(5),
-                            )
-                            .map(|s| s.trim().to_string())
-                            .unwrap_or_default();
+                            let mut props = rel_model.lines().map(|l| l.trim().to_string());
+                            self.release = props.next().unwrap_or_default();
+                            self.model = props.next().unwrap_or_default();
                             break;
                         }
                     }
-                    next_attempt = Instant::now() + Duration::from_secs(10);
+                    next_attempt = Instant::now()
+                        + if adbd_answered {
+                            Duration::from_secs(2)
+                        } else {
+                            Duration::from_secs(5)
+                        };
                 }
                 std::thread::sleep(Duration::from_millis(500));
             }
@@ -1671,6 +1697,34 @@ impl AndroidSession {
                 break;
             }
             std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+
+    /// Poll until the keyguard reports unlocked (`mShowingLockscreen=
+    /// false` in `dumpsys window windows`) or `budget` expires. Replaces
+    /// fixed post-dismiss sleeps: the dismiss composite has usually
+    /// already taken effect by the first poll, so this exits in ~1 s
+    /// instead of always burning the full wait. Same-or-shorter bound
+    /// as the sleeps it replaces — callers pass the old fixed duration
+    /// as `budget`; a guest whose dumpsys lacks the field (or never
+    /// unlocks) simply expires the budget and proceeds exactly like
+    /// the old fixed wait. Each poll is a single short-timeout shell
+    /// call, and the budget is re-checked between polls.
+    pub fn wait_keyguard_dismissed(&mut self, budget: Duration) {
+        let deadline = Instant::now() + budget;
+        while Instant::now() < deadline {
+            let out = self.adb_shell(
+                "dumpsys window windows | grep mShowingLockscreen",
+                Duration::from_secs(5),
+            );
+            if out
+                .as_deref()
+                .map(|o| o.contains("mShowingLockscreen=false"))
+                .unwrap_or(false)
+            {
+                return;
+            }
+            self.wait_seconds(Duration::from_millis(500));
         }
     }
 
@@ -2202,7 +2256,12 @@ fn capture_smaps(s: &AndroidSession, dir: &Path, label: &str) -> String {
 /// so the restored process (e.g. mid-download) is shepherded rather
 /// than killed; its logcat is preserved to `fgo-logcat-restored.txt`
 /// before the usual enlarge+clear scopes classification to the
-/// resumed epoch.
+/// resumed epoch. `cfg.no_reinstall` is the narrower fast path: the
+/// operator asserts the persistent disk already has the splits, so
+/// only `install-multiple` is skipped (the `pm path`/version verify,
+/// Houdini push, bridge wait, logcat setup, and monkey launch still
+/// run); it does not imply a snapshot resume, and `--skip-install`
+/// dominates when both are set.
 pub fn run_fgo_test(
     cfg: &QemuConfig,
     boot_timeout: Duration,
@@ -2218,10 +2277,10 @@ pub fn run_fgo_test(
                 .into(),
         );
     }
-    if !cfg.skip_install && apk_paths.is_empty() {
+    if !cfg.skip_install && !cfg.no_reinstall && apk_paths.is_empty() {
         return Err("fgo-test requires at least one APK path".into());
     }
-    if !cfg.skip_install {
+    if !cfg.skip_install && !cfg.no_reinstall {
         for p in apk_paths {
             if !p.exists() {
                 return Err(format!(
@@ -2263,15 +2322,31 @@ pub fn run_fgo_test(
         "wm dismiss-keyguard; input keyevent 82; svc power stayon true; input swipe 512 720 512 250 400",
         Duration::from_secs(15),
     );
-    s.wait_seconds(Duration::from_secs(3));
+    s.wait_keyguard_dismissed(Duration::from_secs(3));
     // Try adb root (userdebug guests): root adb enables /proc/<pid>/maps and
     // smaps capture for the memory-exhaustion analysis. Best-effort:
     // production adbd refuses and stays shell-scoped; reconnect either way
-    // (adb root restarts adbd).
+    // (adb root restarts adbd). Poll for adbd answering again (the actual
+    // precondition) within the old fixed 3 s wait's budget instead of
+    // sleeping blind: a refused root answers on the first poll, an
+    // accepted one as soon as adbd has restarted. If nothing answers in
+    // the budget, fall back to the old one-shot connect + id attempt.
     let _ = s.adb_raw(&["root"], Duration::from_secs(15));
-    s.wait_seconds(Duration::from_secs(3));
-    let _ = s.adb_raw(&["connect", &s.adb_addr], Duration::from_secs(10));
-    if let Some(u) = s.adb_shell("id -u", Duration::from_secs(10)) {
+    let root_deadline = Instant::now() + Duration::from_secs(3);
+    let mut uid_out: Option<String> = None;
+    while Instant::now() < root_deadline {
+        let _ = s.adb_raw(&["connect", &s.adb_addr], Duration::from_secs(2));
+        if let Some(u) = s.adb_shell("id -u", Duration::from_secs(2)) {
+            uid_out = Some(u);
+            break;
+        }
+        s.wait_seconds(Duration::from_millis(500));
+    }
+    if uid_out.is_none() {
+        let _ = s.adb_raw(&["connect", &s.adb_addr], Duration::from_secs(10));
+        uid_out = s.adb_shell("id -u", Duration::from_secs(10));
+    }
+    if let Some(u) = uid_out {
         s.steps.push(format!("adb uid after root attempt: {}", u.trim()));
     }
     // Optional snapshot point: booted + settled, before install. Restoring
@@ -2340,6 +2415,25 @@ pub fn run_fgo_test(
             "--skip-install set: skipping adb install-multiple (resuming restored session)"
                 .to_string(),
         );
+        if cfg.no_reinstall {
+            s.steps.push(
+                "--no-reinstall also set: --skip-install dominates (no relaunch, no Houdini push/wait)"
+                    .to_string(),
+            );
+        }
+        String::new()
+    } else if cfg.no_reinstall {
+        // Operator-asserted fast path: the persistent disk already has
+        // these splits from a prior run, so don't pay install-multiple
+        // again. Unlike --skip-install this is not a snapshot resume:
+        // the Houdini push above and the bridge wait below already ran,
+        // and the monkey launch below still runs. The strict
+        // `pm path` prefix + version checks below are the verification
+        // (a stale/absent install fails there, not silently here).
+        s.steps.push(
+            "--no-reinstall set: skipping adb install-multiple (operator asserts persistent disk already has splits; pm path/version verify below)"
+                .to_string(),
+        );
         String::new()
     } else {
         let mut install_args: Vec<&str> = vec!["install-multiple", "-r"];
@@ -2368,29 +2462,38 @@ pub fn run_fgo_test(
         text
     };
 
-    let pm_path = s
-        .adb_shell("pm path com.aniplex.fategrandorder", Duration::from_secs(10))
-        .map(|o| o.trim().to_string())
+    // One batched shell call for the `pm path` verify and the package
+    // version/ABI info (previously two sequential roundtrips): the
+    // `package:` line is the pm-path answer, the remaining lines are
+    // the dumpsys package grep. Timeout matches the old dumpsys call.
+    let pkg_out = s
+        .adb_shell(
+            "pm path com.aniplex.fategrandorder; dumpsys package com.aniplex.fategrandorder | grep -iE 'primaryCpuAbi|secondaryCpuAbi|versionName|codePath|legacyNativeLibrary'",
+            Duration::from_secs(15),
+        )
+        .unwrap_or_default();
+    let pm_path = pkg_out
+        .lines()
+        .find(|l| l.trim().starts_with("package:"))
+        .map(|l| l.trim().to_string())
         .unwrap_or_default();
     s.steps.push(format!("pm path: {pm_path}"));
-    // Resume mode has no install output to cross-check, so require the
-    // canonical `pm path` prefix (an error string must not false-pass).
-    let package_present = if cfg.skip_install {
-        pm_path.starts_with("package:")
-    } else {
-        !pm_path.is_empty()
-    };
-    let install_ok =
-        (cfg.skip_install || install_text.contains("Success")) && package_present;
+    // Require the canonical `pm path` prefix in every mode (an error
+    // string must not false-pass; the batched parse above yields
+    // either that line or an empty string). This matches the old
+    // resume-mode rule and tightens the fresh-install rule, whose old
+    // "any non-empty output" check could pass on an error message.
+    let package_present = pm_path.starts_with("package:");
+    let install_ok = (cfg.skip_install || cfg.no_reinstall || install_text.contains("Success"))
+        && package_present;
 
-    if let Some(info) = s.adb_shell(
-        "dumpsys package com.aniplex.fategrandorder | grep -iE 'primaryCpuAbi|secondaryCpuAbi|versionName|codePath|legacyNativeLibrary'",
-        Duration::from_secs(15),
-    ) {
-        let info = info.trim();
-        if !info.is_empty() {
-            s.steps.push(format!("package info:\n{info}"));
-        }
+    let info_lines: Vec<&str> = pkg_out
+        .lines()
+        .filter(|l| !l.trim().starts_with("package:"))
+        .collect();
+    let info = info_lines.join("\n").trim().to_string();
+    if !info.is_empty() {
+        s.steps.push(format!("package info:\n{info}"));
     }
 
     // Capture logcat (full dump to file + filtered highlights) at any exit.
@@ -2523,12 +2626,21 @@ pub fn run_fgo_test(
             Duration::from_secs(30),
         );
     }
+    // One batched shell call replaces the old diagnostic grep, the
+    // immersive seed put, and the policy_control get (three sequential
+    // roundtrips): the greps run first (pre-seed state, exactly the old
+    // diagnostic), then the put, then an `echo PCVAL` marker separates
+    // the policy_control value the conditional put below branches on.
+    // The 20 s timeout matches the old diagnostic call.
+    let mut policy_control = String::new();
     if let Some(out) = s.adb_shell(
-        "settings list global | grep -i immers; settings list secure | grep -i immers; settings get global policy_control",
+        "settings list global | grep -i immers; settings list secure | grep -i immers; settings put secure immersive_mode_confirmations confirmed; echo PCVAL; settings get global policy_control",
         Duration::from_secs(20),
     ) {
-        let flat = out.trim().replace('\n', " ");
+        let (diag, pc) = out.split_once("PCVAL").unwrap_or((out.as_str(), ""));
+        let flat = diag.trim().replace('\n', " ");
         s.steps.push(format!("immersive settings: {flat}"));
+        policy_control = pc.trim().to_string();
     }
     // Pre-seed the immersive-mode confirmation so the "Viewing full screen"
     // cling never appears (it held input focus for whole runs). Research
@@ -2541,15 +2653,10 @@ pub fn run_fgo_test(
     // works. Also set policy_control's immersive.preconfirms as a second,
     // per-package suppression layer (PolicyControl.disableImmersiveConfirmation).
     {
-        let _ = s.adb_shell(
-            "settings put secure immersive_mode_confirmations confirmed",
-            Duration::from_secs(10),
-        );
-        let pc = s
-            .adb_shell("settings get global policy_control", Duration::from_secs(10))
-            .map(|o| o.trim().to_string())
-            .unwrap_or_default();
-        if pc.is_empty() || pc == "null" {
+        // The secure seed put and the policy_control get already ran
+        // in the batched call above; only the conditional
+        // policy_control put (first-ever run on this disk) remains.
+        if policy_control.is_empty() || policy_control == "null" {
             let _ = s.adb_shell(
                 "settings put global policy_control immersive.preconfirms=com.aniplex.fategrandorder",
                 Duration::from_secs(10),
@@ -2570,7 +2677,7 @@ pub fn run_fgo_test(
         "wm dismiss-keyguard; input keyevent 82; input swipe 512 720 512 250 400",
         Duration::from_secs(15),
     );
-    s.wait_seconds(Duration::from_secs(2));
+    s.wait_keyguard_dismissed(Duration::from_secs(2));
     // Baseline tombstone listing for the drive/late early-exit poll: a
     // stale tombstone from a previous crashed run on this persistent
     // disk must not trigger it; only a NEW tombstone file counts.
@@ -2597,8 +2704,38 @@ pub fn run_fgo_test(
     s.steps.push(format!("launch (monkey): {launch_out}"));
 
     // Early dumps: under Houdini the game may render briefly then crash, so
-    // capture inside the first seconds, not just at 20 s.
-    s.wait_seconds(Duration::from_secs(6));
+    // capture inside the first seconds, not just at 20 s. Poll for FGO in
+    // the foreground inside the first 6 s window instead of always
+    // sleeping it blind: on fast guests the activity resumes in ~1-3 s
+    // and the first frame can be taken then. Polls only start in the
+    // first 4 s (2 s timeout each), so overshoot past 6 s is bounded by
+    // one poll; if FGO is not seen, the remainder of the window is
+    // waited out exactly as before (an empty/failed poll means the
+    // dumpsys shape differs on this guest — same fallback). The 12 s,
+    // 20 s, and 45 s evidence frames below keep their waits unchanged.
+    let launch_start = Instant::now();
+    let mut fgo_foreground = false;
+    while launch_start.elapsed() < Duration::from_secs(4) {
+        match s.adb_shell(
+            "dumpsys window windows | grep mCurrentFocus",
+            Duration::from_secs(2),
+        ) {
+            Some(out) if out.contains("com.aniplex.fategrandorder") => {
+                fgo_foreground = true;
+                break;
+            }
+            Some(out) if !out.trim().is_empty() => {
+                s.wait_seconds(Duration::from_millis(500));
+            }
+            _ => break,
+        }
+    }
+    if fgo_foreground {
+        s.steps
+            .push("launch poll: FGO foreground before 6s frame".to_string());
+    } else {
+        s.wait_seconds(Duration::from_secs(6).saturating_sub(launch_start.elapsed()));
+    }
     let sd0 = s.screendump(&screendump_dir.join("fgo-launch-6s.png"));
     s.steps.push(format!("screendump@6s: {sd0}"));
     s.wait_seconds(Duration::from_secs(6));
@@ -3345,6 +3482,8 @@ mod tests {
             snapshot_before_shutdown: Some("bliss16-before-shutdown".to_string()),
             // skip_install is supervisor-side (fgo-test resume mode) only.
             skip_install: true,
+            // no_reinstall likewise (fgo-test install skip) only.
+            no_reinstall: true,
             ..QemuConfig::default()
         };
         let joined = cfg.build_args().join(" ");
@@ -3363,6 +3502,10 @@ mod tests {
         assert!(
             !joined.contains("skip-install") && !joined.contains("skip_install"),
             "skip_install must not emit a QEMU arg: {joined}"
+        );
+        assert!(
+            !joined.contains("no-reinstall") && !joined.contains("no_reinstall"),
+            "no_reinstall must not emit a QEMU arg: {joined}"
         );
     }
 

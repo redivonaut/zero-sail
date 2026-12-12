@@ -108,13 +108,22 @@ evidence is not restated — see
 
 ## 32-bit VA exhaustion signature: `malloc(16777240)`
 
-- **Signature:** `malloc(16777240) failed` → `std::bad_alloc`
-  (fallback signature: a null deref in `libhoudini.so`), while loading
-  the title screen.
+- **Signature (two observed forms, same wall):**
+  `malloc(16777240) failed` → `std::bad_alloc` (fallback signature
+  previously recorded as a null deref in `libhoudini.so`), **and**
+  SIGSEGV (SEGV_ACCERR, fault addr 0x35e0838) in
+  `/system/vendor/lib/libhoudini.so` on UnityGfxDeviceW with
+  malloc/bad_alloc count = 0 — while loading the title screen.
 - **Cause:** 32-bit virtual-address exhaustion — a `/proc` capture at
   the crash window showed VmSize 3.65 GiB of the 4 GiB VA space
   (README). It reproduced independent of guest RAM (6/8/10 GiB), so
-  more `-memory` is not a fix.
+  more `-memory` is not a fix. `--smp 2` does not move VA either
+  (Bliss 15 experiment 2026-12-11, smp2/qemu64/8192/q35/whpx, rounds 4,
+  `images/fgo-test-R4a-smp2/`: died 20:32:13 after disclaimer →
+  CONNECTING → SERVANT LOADING tip; VmSize 45 s 3,319,720 kB → drive1
+  3,521,592 kB → drive2 3,870,232 kB = 3.691 GiB ≈ baseline, Δ≈0;
+  Threads 116 → 107 → 106; title never rendered; supervisor
+  **NOT LAUNCHED**) — smp ruled out as a VA lever.
 - **Diagnostic:** The harness's smaps captures (below) record VmSize/
   RSS at 45 s / drive / late points, which is how this was confirmed.
 
@@ -136,6 +145,37 @@ evidence is not restated — see
 - **Fix:** No fix is recorded in README. Do not chase DNS/network
   first; classify with the diagnostics below and see the
   [README stall section](../README.md#phase-4-results-so-far).
+
+## Houdini transplant ABI failure: version-tag mismatch (Android-x86 9)
+
+- **Signature:** Houdini 12 canonical patched sfs mounts (`loop4` on
+  `/system/lib/arm`, `/system/lib/libhoudini.so` 5,832,600 B
+  bind-mounted), but `libnb` `dlopen` fast-fails: `cannot locate
+  symbol "android_set_application_target_sdk_version"` referenced by
+  libhoudini; `Native bridge is enabled but callbacks not found`;
+  `init.svc.nativebridge=stopped`. FGO process stays foreground on an
+  identical black frame.
+- **Cause:** version binding, not absence. ELF audit of the patched
+  libhoudini shows 13 UND symbols; all exist in A9 `libdl.so` by name,
+  but three (`android_set_application_target_sdk_version`,
+  `android_update_LD_LIBRARY_PATH` as `LIBDL_ANDROID`;
+  `android_get_application_target_sdk_version` as `LIBC_N`) are
+  defined `@@LIBC_PLATFORM` in A9 libdl. Bionic requires an exact
+  versym match with no fallback. Houdini 9 tags the same functions
+  `LIBC_PLATFORM`, which is why stock works. Mount/sfs plumbing is
+  not the blocker.
+- **Fix candidate:** `patched+versym` variant — rewrite the three
+  `.gnu.version` entries to Houdini 12's own `LIBC_PLATFORM` verneed
+  index (3 diff bytes; libhoudini sha256 `33172989…`), rebuilt as
+  canonical sfs (sha256 `19e2f629…`). A stub-`libx.so` variant
+  (versions `LIBDL_ANDROID`+`LIBC_N`) is built as fallback. Fresh
+  data disk per variant: `enable_nativebridge` short-circuits on an
+  existing `/system/lib/libhoudini.so` and never remounts.
+- **Status:** versym variant under live test 2026-12-11 — **verdict
+  TODO**. Watchlist if dlopen passes: CPU-feature gating (R3),
+  callback-struct skew (expected benign, append-only v6→v4),
+  `tcbxa/tcbxs/xstdata` ENOENT loops.
+- **See also:** README Android-x86 post-disclaimer stall (Transplant 2).
 
 ## Diagnostic tooling pointers
 

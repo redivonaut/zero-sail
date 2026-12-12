@@ -139,7 +139,19 @@ game, but it never advances. Evidence (Houdini 9):
   (`qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+aes,+pclmulqdq,+x2apic`, WHPX):
   identical stall — disclaimer frames, then pure-black drive/late frames,
   VmSize stable ~2.29 GiB, no tombstone. SSE-only CPUID gating ruled out;
-  the `+AVX` variant and the Bliss-Houdini transplant remain queued.
+  the `+AVX` variant remains queued.
+- **Transplant 2 (Houdini 12 canonical patched sfs on Android-x86 9) —
+  mount OK, bridge ABI version-tag failure.** The squashfs mounts
+  successfully (loop4 on `/system/lib/arm`; `/system/lib/libhoudini.so`,
+  5,832,600 B, bind-mounted), but `libnb` `dlopen` fast-fails:
+  `cannot locate symbol "android_set_application_target_sdk_version"`
+  referenced by libhoudini → `Native bridge is enabled but callbacks
+  not found`; `init.svc.nativebridge=stopped`. Root cause (ELF audit):
+  all 13 UND symbols exist in A9 libdl by name, but three are
+  version-tagged `LIBDL_ANDROID`/`LIBC_N` in Houdini 12 vs
+  `LIBC_PLATFORM` in A9 — bionic requires an exact versym match. A
+  `patched+versym` variant (3-byte `.gnu.version` rewrite) is built
+  and under live test — **verdict TODO** (see troubleshooting).
 - Conclusion: a local wait, most consistent with an async-load completion
   signal (futex/atomic) lost under Houdini 9 vs Unity 6000.0.68f1 — a
   translator incompatibility, not a network problem. (Play Asset Delivery
@@ -153,11 +165,25 @@ disclaimer → data-update prompt → **1.37 GB download completes
 on the graphics thread. (Rank B− attempted: title loading was reached,
 but the title never rendered.)
 
-- `malloc(16777240) failed` → `std::bad_alloc` (the fallback signature is
-  a null deref in `libhoudini.so`), independent of guest RAM (6/8/10 GiB).
+- `malloc(16777240) failed` → `std::bad_alloc` (one title-load
+  signature; the fallback signature was previously recorded as a null
+  deref in `libhoudini.so`), independent of guest RAM (6/8/10 GiB).
 - An adb-root `/proc` capture at the crash window confirms **32-bit VA
   exhaustion**: VmSize 3.65 GiB of the 4 GiB VA space; RSS 2.0 GiB
   (2.2 GiB was already mapped at the Android-x86 stall point).
+- **`--smp 2` VA experiment (2026-12-11) — FAILED / ruled out.** Run
+  `images/fgo-test-R4a-smp2/` (QEMU spawn 20:29:31; smp2/qemu64/8192/q35/whpx,
+  rounds 4) progressed disclaimer → CONNECTING → SERVANT LOADING tip,
+  then died 20:32:13: SIGSEGV (SEGV_ACCERR, fault addr 0x35e0838) in
+  `/system/vendor/lib/libhoudini.so` on UnityGfxDeviceW, with
+  malloc/`std::bad_alloc` count = 0 this run — an alternate baseline
+  signature at the same wall (see troubleshooting). Title never
+  rendered; supervisor **NOT LAUNCHED**. VmSize: 45 s 3,319,720 kB →
+  drive1 3,521,592 kB → drive2 3,870,232 kB (3.691 GiB ≈ baseline
+  3.65 GiB, Δ≈0); Threads 116 → 107 → 106. Conclusion: smp does not
+  move VA; `--smp 2` ruled out. Title-load death is now observed with
+  two signatures (bad_alloc **and** libhoudini SEGV_ACCERR) at the
+  same wall.
 
 The arm64 bundle on this guest installs, then crashes instantly
 (SIGSEGV `0xdead0000` in UnityMain).
