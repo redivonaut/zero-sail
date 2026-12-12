@@ -45,7 +45,14 @@ USAGE:
                              images/android-x86_64-9.0-r2.iso (prepare with
                              `python scripts/prepare-android.py`).
                              `--guest bliss` boots BlissOS 15 (prepare with
-                             `python scripts/prepare-bliss.py`)
+                             `python scripts/prepare-bliss.py`); its default
+                             `-cpu` is the enriched SSE4/POPCNT/AES/PCLMULQDQ
+                             `qemu64` string Bliss 15's Houdini64 requires
+                             (bare `qemu64` dies instantly in its CPU-feature
+                             gate), still with no XSAVE/AVX/F16C exposure.
+                             `--cpu C` overrides that default wholesale.
+                             Other guests keep the bare `qemu64` default;
+                             `bliss16` still needs `--accel tcg --cpu max`.
   zero-sail fgo-test [--apk-dir DIR] [--timeout SECS] [--screendump-dir DIR]
                              [--kernel P] [--initrd P] [--cdrom P] [--disk P]
                              [--serial-log P] [--serial-port N] [--append S]
@@ -60,7 +67,8 @@ USAGE:
                              screendumps + logcat, classify the rank.
                              Default apk-dir: images/fgo/armeabi_v7a.
                              `--guest bliss` uses the BlissOS 15 profile
-                             (separate data disk; in-system ARM bridge)
+                             (separate data disk; in-system ARM bridge;
+                             enriched default `-cpu` as under `boot-android`)
                              `--window` shows an interactive SDL window; `--no-grab` stops SDL
                               capturing your pointer (no Ctrl+Alt+G needed)
                              (default is headless + QMP screendumps).
@@ -295,7 +303,9 @@ fn parse_config_args(args: &[String], mut cfg: QemuConfig) -> QemuConfig {
 /// since the default HWC wants a real GPU; `bliss` additionally has an
 /// in-system ARM bridge (no Houdini sideload needed). Prep per the usage
 /// text: `prepare-android.py` for android-x86, `prepare-bliss.py` for
-/// Bliss.
+/// Bliss. `bliss` additionally defaults `-cpu` to the enriched SSE
+/// `qemu64` string in `BLISS_CPU_DEFAULT` (its in-system Houdini64 CPU-
+/// feature gate); the other profiles keep the bare `qemu64` seed.
 struct GuestProfile {
     /// Direct-boot kernel path (`-kernel`).
     kernel: PathBuf,
@@ -308,7 +318,27 @@ struct GuestProfile {
     /// Extra kernel-cmdline fragment appended to the shared `append`
     /// string (empty for android-x86; software-rendering flags for Bliss).
     append_extra: &'static str,
+    /// Default `-cpu` seeded into `QemuConfig` before `parse_config_args`
+    /// runs (so an explicit `--cpu` overrides it wholesale): enriched SSE
+    /// features for `bliss` (see `BLISS_CPU_DEFAULT`); bare `qemu64` for
+    /// `android-x86` and `bliss16`, unchanged. Bliss 16's known-working
+    /// TCG form passes `--accel tcg --cpu max` explicitly and its snapshot
+    /// tags encode that accel/cpu tuple, so no coded default there may
+    /// preempt or alter the explicit form.
+    cpu_default: &'static str,
 }
+
+/// Enriched default `-cpu` for `--guest bliss` (BlissOS 15): bare `qemu64`
+/// lacks SSE4.1/SSE4.2/POPCNT/AES/PCLMULQDQ, and Bliss 15's in-system
+/// Houdini64 dies instantly (`0xdead0000` in its translator `die()` CPU-
+/// feature gate) on the first gated SIMD variant — these features are
+/// load-bearing, not tuning (the arm64 bundle only reaches the download
+/// with them present; bare `qemu64` never gets past UnityMain startup).
+/// Deliberately no `+avx`/`+f16c`/`+xsave` (XSAVE/VEX exposure trips the
+/// WHPX bug behind the `host`/`max` failures) and no `+x2apic`. Pass
+/// `--cpu qemu64` explicitly to restore the bare model (e.g. for A/B
+/// against the historical bare-default ARM32 experiments).
+const BLISS_CPU_DEFAULT: &str = "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+aes,+pclmulqdq";
 
 /// Resolve the `--guest` profile: the first `--guest` flag wins; missing
 /// or unrecognized values fall back to the `android-x86` profile.
@@ -335,6 +365,7 @@ fn guest_profile(args: &[String]) -> GuestProfile {
             cdrom: PathBuf::from("images/bliss16-v16.9.7.iso"),
             disk: PathBuf::from("images/bliss16-data.qcow2"),
             append_extra: " nomodeset HWACCEL=0",
+            cpu_default: "qemu64",
         },
         "bliss" => GuestProfile {
             kernel: PathBuf::from("images/bliss/kernel"),
@@ -342,6 +373,7 @@ fn guest_profile(args: &[String]) -> GuestProfile {
             cdrom: PathBuf::from("images/bliss-v15.9.2.iso"),
             disk: PathBuf::from("images/bliss-data.qcow2"),
             append_extra: " nomodeset HWACCEL=0",
+            cpu_default: BLISS_CPU_DEFAULT,
         },
         _ => GuestProfile {
             kernel: PathBuf::from("images/android-x86/kernel"),
@@ -349,8 +381,31 @@ fn guest_profile(args: &[String]) -> GuestProfile {
             cdrom: PathBuf::from("images/android-x86_64-9.0-r2.iso"),
             disk: PathBuf::from("images/android-data.qcow2"),
             append_extra: "",
+            cpu_default: "qemu64",
         },
     }
+}
+
+/// Visibility note for an enriched profile cpu default: `Some(_)` iff
+/// the resolved config still carries the profile default and that
+/// default deviates from the legacy bare `qemu64` seed (today: only
+/// `bliss`). The supervisor's launching step already prints the
+/// resolved cpu verbatim in the run summary; this names *why* it is
+/// enriched before spawn, and stays silent when `--cpu` overrode it
+/// wholesale (or for the bare-default profiles). Pure (returns the
+/// note) so tests can pin both directions.
+fn enriched_cpu_default_note(cfg: &QemuConfig, prof: &GuestProfile) -> Option<String> {
+    if prof.cpu_default == "qemu64" {
+        return None;
+    }
+    if cfg.cpu.as_deref() != Some(prof.cpu_default) {
+        return None;
+    }
+    Some(format!(
+        "note: guest profile default cpu {} applies (enriched qemu64 for \
+         Bliss 15 Houdini64; pass --cpu C to override wholesale)",
+        prof.cpu_default
+    ))
 }
 
 fn main() -> ExitCode {
@@ -500,9 +555,11 @@ fn main() -> ExitCode {
                 machine: Some("q35".to_string()),
                 // NOTE: -cpu host/max under WHPX on this QEMU build fails with
                 // "failed to get xsave state" / "Unexpected VP exit code 4"
-                // once the guest uses XSAVE/AVX. qemu64 (no XSAVE exposure)
-                // boots Android-x86 cleanly. Override with --cpu if desired.
-                cpu: Some("qemu64".to_string()),
+                // once the guest uses XSAVE/AVX. The profile default avoids
+                // XSAVE exposure: bare qemu64 for android-x86/bliss16, the
+                // enriched SSE qemu64 for bliss (Houdini64 gate; see
+                // BLISS_CPU_DEFAULT). Override wholesale with --cpu if desired.
+                cpu: Some(prof.cpu_default.to_string()),
                 kernel: Some(prof.kernel.clone()),
                 initrd: Some(prof.initrd.clone()),
                 append: Some(format!(
@@ -522,6 +579,9 @@ fn main() -> ExitCode {
                 ..QemuConfig::default()
             };
             cfg = parse_config_args(&args, cfg);
+            if let Some(note) = enriched_cpu_default_note(&cfg, &prof) {
+                eprintln!("{note}");
+            }
             let mut timeout_secs: u64 = 180;
             let mut screendump = PathBuf::from("images/android-boot.png");
             let mut i = 1;
@@ -620,8 +680,10 @@ fn main() -> ExitCode {
                 memory_mb: 8192,
                 smp: 4,
                 machine: Some("q35".to_string()),
-                // qemu64: host/max trip the WHPX XSAVE bug (see boot-android).
-                cpu: Some("qemu64".to_string()),
+                // Profile default cpu: bare qemu64, or the enriched SSE
+                // qemu64 for bliss (see boot-android / BLISS_CPU_DEFAULT);
+                // host/max trip the WHPX XSAVE bug there. --cpu overrides.
+                cpu: Some(prof.cpu_default.to_string()),
                 kernel: Some(prof.kernel.clone()),
                 initrd: Some(prof.initrd.clone()),
                 append: Some(format!(
@@ -641,6 +703,9 @@ fn main() -> ExitCode {
                 ..QemuConfig::default()
             };
             cfg = parse_config_args(&args, cfg);
+            if let Some(note) = enriched_cpu_default_note(&cfg, &prof) {
+                eprintln!("{note}");
+            }
             let mut timeout_secs: u64 = 180;
             let mut late_rounds: u32 = 8;
             let mut apk_dir = PathBuf::from("images/fgo/armeabi_v7a");
@@ -952,5 +1017,124 @@ mod tests {
         );
         assert_eq!(cfg.ram_guard_gb, Some(8));
         assert_eq!(cfg.memory_mb, 8192);
+    }
+
+    #[test]
+    fn guest_cpu_defaults_are_bliss_scoped() {
+        // Bliss (15) is the only profile whose default deviates from the
+        // legacy bare qemu64 seed, and it carries exactly the enriched
+        // Houdini64-required features — no XSAVE/VEX exposure.
+        let bliss = guest_profile(&argv(&["boot-android", "--guest", "bliss"]));
+        assert_eq!(
+            bliss.cpu_default,
+            "qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+aes,+pclmulqdq"
+        );
+        assert_eq!(bliss.cpu_default, BLISS_CPU_DEFAULT);
+        for feat in [
+            "+ssse3",
+            "+sse4.1",
+            "+sse4.2",
+            "+popcnt",
+            "+aes",
+            "+pclmulqdq",
+        ] {
+            assert!(bliss.cpu_default.contains(feat), "missing {feat}");
+        }
+        for feat in ["+avx", "+f16c", "+xsave", "+xsaveopt", "+x2apic"] {
+            assert!(!bliss.cpu_default.contains(feat), "unexpected {feat}");
+        }
+        // bliss16 and android-x86 (incl. unrecognized/missing --guest)
+        // keep the bare qemu64 seed byte-identically: bliss16 snapshot
+        // runs pass --accel tcg --cpu max explicitly (see override case).
+        for a in [
+            vec!["boot-android", "--guest", "bliss16"],
+            vec!["fgo-test", "--guest", "bliss16", "--accel", "tcg"],
+            vec!["boot-android"],
+            vec!["boot-android", "--guest", "bogus"],
+        ] {
+            assert_eq!(
+                guest_profile(&argv(&a)).cpu_default,
+                "qemu64",
+                "argv: {a:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn guest_cpu_default_seeds_and_cpu_override_wins() {
+        // Replicate the boot-android/fgo-test seeding: profile default
+        // first, then parse_config_args (--cpu replaces it wholesale).
+        let seeded = |a: &[&str]| {
+            let prof = guest_profile(&argv(a));
+            let cfg = QemuConfig {
+                cpu: Some(prof.cpu_default.to_string()),
+                ..QemuConfig::default()
+            };
+            parse_config_args(&argv(a), cfg)
+        };
+        // Bliss, no --cpu: enriched default reaches the QEMU args.
+        let cfg = seeded(&["fgo-test", "--guest", "bliss"]);
+        assert_eq!(cfg.cpu.as_deref(), Some(BLISS_CPU_DEFAULT));
+        assert!(
+            cfg.build_args()
+                .join(" ")
+                .contains(&format!("-cpu {}", BLISS_CPU_DEFAULT)),
+            "args: {}",
+            cfg.build_args().join(" ")
+        );
+        // Bliss, explicit --cpu: wholesale override, bare included (the
+        // historical ARM32/VA experiments remain reproducible this way).
+        for v in ["qemu64", "max"] {
+            let cfg = seeded(&["fgo-test", "--guest", "bliss", "--cpu", v]);
+            assert_eq!(cfg.cpu.as_deref(), Some(v), "--cpu {v}");
+        }
+        // bliss16 TCG snapshot tuple: explicit max preserved untouched.
+        let cfg = seeded(&[
+            "boot-android",
+            "--guest",
+            "bliss16",
+            "--accel",
+            "tcg",
+            "--cpu",
+            "max",
+        ]);
+        assert_eq!(cfg.cpu.as_deref(), Some("max"));
+        assert_eq!(cfg.accel, "tcg");
+        // bliss16/android-x86, no --cpu: legacy bare seed unchanged.
+        for a in [
+            vec!["boot-android", "--guest", "bliss16"],
+            vec!["boot-android"],
+            vec!["fgo-test"],
+        ] {
+            assert_eq!(seeded(&a).cpu.as_deref(), Some("qemu64"), "argv: {a:?}");
+        }
+    }
+
+    #[test]
+    fn enriched_cpu_note_only_when_bliss_default_applies() {
+        let seeded = |a: &[&str]| {
+            let prof = guest_profile(&argv(a));
+            let cfg = QemuConfig {
+                cpu: Some(prof.cpu_default.to_string()),
+                ..QemuConfig::default()
+            };
+            let cfg = parse_config_args(&argv(a), cfg);
+            (cfg, prof)
+        };
+        // Bliss default applies: note names the enriched cpu.
+        let (cfg, prof) = seeded(&["boot-android", "--guest", "bliss"]);
+        let note = enriched_cpu_default_note(&cfg, &prof).expect("bliss default note");
+        assert!(note.contains(BLISS_CPU_DEFAULT), "note: {note}");
+        // Explicit --cpu on bliss: override wins, note silent.
+        let (cfg, prof) = seeded(&["fgo-test", "--guest", "bliss", "--cpu", "qemu64"]);
+        assert_eq!(enriched_cpu_default_note(&cfg, &prof), None);
+        // Other profiles never note (bare default, incl. bliss16/max).
+        for a in [
+            vec!["boot-android", "--guest", "bliss16", "--cpu", "max"],
+            vec!["boot-android"],
+        ] {
+            let (cfg, prof) = seeded(&a);
+            assert_eq!(enriched_cpu_default_note(&cfg, &prof), None, "argv: {a:?}");
+        }
     }
 }

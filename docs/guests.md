@@ -57,16 +57,31 @@ How ARM APKs run on each x86 guest differs per profile:
 ## Accel / CPU constraints
 
 Defaults in `main.rs` for `boot-android` (4096 MB) and `fgo-test`
-(8192 MB) are alike: machine `q35`, smp 4, cpu `qemu64`, accel from
-the probe recommendation unless `--accel` overrides it. Two
-host-specific constraints recorded in the code and README qualify
-those defaults:
+(8192 MB) are alike: machine `q35`, smp 4, accel from the probe
+recommendation unless `--accel` overrides it, and a per-profile cpu
+default seeded before `--cpu` parsing (`GuestProfile::cpu_default`):
+bare `qemu64` for `android-x86` and `bliss16`, and — for `bliss`
+(BlissOS 15) only — the enriched
+`qemu64,+ssse3,+sse4.1,+sse4.2,+popcnt,+aes,+pclmulqdq` (still no
+XSAVE/AVX/F16C exposure; `--cpu C` overrides any profile default
+wholesale, and a pre-spawn note names the enriched default when it
+applies). Two host-specific constraints recorded in the code and
+README qualify those defaults:
 
-- **`qemu64` is mandatory under WHPX on the tested host/QEMU build.**
-  `-cpu host`/`max` trip a WHPX XSAVE bug (`failed to get xsave state`
-  / `Unexpected VP exit code 4` once the guest uses XSAVE/AVX), while
-  `qemu64` exposes no XSAVE and boots cleanly (comment in `main.rs`).
-  `--cpu` can override this, at that risk. See
+- **`qemu64` (no XSAVE) is mandatory under WHPX on the tested
+  host/QEMU build.** `-cpu host`/`max` trip a WHPX XSAVE bug
+  (`failed to get xsave state` / `Unexpected VP exit code 4` once the
+  guest uses XSAVE/AVX), while `qemu64` exposes no XSAVE and boots
+  cleanly (comment in `main.rs`). Bliss 15 is the one exception to
+  the *bare* form: its in-system Houdini64 dies instantly
+  (`0xdead0000`, its translator `die()` CPU-feature gate) under bare
+  `qemu64`, so the `bliss` profile default adds exactly the missing
+  SSE4.1/SSE4.2/POPCNT/AES/PCLMULQDQ features (plus explicit `+ssse3`)
+  — the arm64 bundle only reaches the download with them. Those
+  features are additive on the same `qemu64` base, so the WHPX XSAVE
+  constraint is unchanged; `--cpu qemu64` restores the bare model
+  explicitly (e.g. to reproduce the historical bare-default ARM32
+  experiments). See
   [troubleshooting.md](troubleshooting.md#whpx-crashes-with--cpu-host-or-max-xsave--vp-exit).
 - **Bliss 16 (arm64) needs TCG with `-cpu max`.** Under WHPX the
   `libndk_translation` path aborts on its F16C check
@@ -77,7 +92,12 @@ those defaults:
   `cargo run -- fgo-test --guest bliss16 --accel tcg --cpu max ...`
   (see [README Usage](../README.md#usage)); expect a slow,
   software-emulated run. Snapshot tags must then encode that
-  accel/cpu tuple — see [snapshots.md](snapshots.md).
+  accel/cpu tuple — see [snapshots.md](snapshots.md). The `bliss`
+  enriched default must never be applied here: under TCG the
+  `qemu64,...` string would replace the required `max` model and
+  break restore of every `bliss16-tcg-max-*` snapshot, so the
+  `bliss16` profile default stays bare `qemu64` and the explicit
+  `--cpu max` form is untouched.
 
 Results per guest/bundle are deliberately not restated here; they are
 recorded once, with evidence, in
