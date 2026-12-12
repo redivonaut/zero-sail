@@ -31,6 +31,7 @@ import queue
 import sys
 import threading
 import time
+import traceback
 from collections import deque, namedtuple
 from pathlib import Path
 
@@ -298,12 +299,20 @@ def find_qemu_window():
         pid = wintypes.DWORD()
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         image = _process_image_name(pid.value).lower()
-        if "qemu-system" in image or "qemu" in _window_title(hwnd).lower():
-            found.append(hwnd)
+        if "qemu-system" in image:
+            found.append(("image", hwnd))
+        elif "qemu" in _window_title(hwnd).lower():
+            # Title-only matches are a fallback: any window mentioning
+            # QEMU (a terminal running a qemu command, a browser tab)
+            # must not win over a real qemu-system window.
+            found.append(("title", hwnd))
         return True
 
     user32.EnumWindows(proc_type(callback), 0)
-    return found[0] if found else None
+    for kind, hwnd in found:
+        if kind == "image":
+            return hwnd
+    return found[0][1] if found else None
 
 
 def _child_windows(hwnd):
@@ -386,6 +395,28 @@ def _hide_console_window():
             user32.ShowWindow(hwnd, 0)  # SW_HIDE
     except Exception:
         pass
+
+
+def _set_window_pos(hwnd, left, top, width, height):
+    """Move/resize a window to absolute screen coords (Windows).
+
+    Returns True only if SetWindowPos reported success.
+    """
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        user32.SetWindowPos.restype = ctypes.c_bool
+        user32.SetWindowPos.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, ctypes.c_uint,
+        ]
+        # SWP_NOZORDER | SWP_NOACTIVATE (keep topmost z-order/active win)
+        return bool(user32.SetWindowPos(
+            hwnd, None, left, top, width, height, 0x0004 | 0x0010
+        ))
+    except Exception:
+        return False
 
 
 def set_window_title(hwnd, title):
@@ -519,8 +550,9 @@ def run_integrated(args, stats_queue, stop):
     root.geometry("800x600+100+100")
 
     state = {
-        "hwnd": None, "title0": None, "rect": None, "latest": None,
-        "history": [], "last_frames": -1, "closed": False,
+        "hwnd": None, "title0": None, "title_hwnd": None, "rect": None,
+        "latest": None, "history": [], "last_frames": -1,
+        "closed": False, "polls": 0, "last_find": 0.0,
     }
 
     def apply_click_through():
@@ -543,8 +575,8 @@ def run_integrated(args, stats_queue, stop):
             set_click_through(child, apply_colour_key=False)
 
     def restore_title():
-        if state["hwnd"] and state["title0"]:
-            set_window_title(state["hwnd"], state["title0"])
+        if state["title_hwnd"] and state["title0"] is not None:
+            set_window_title(state["title_hwnd"], state["title0"])
 
     def close():
         if state["closed"]:
@@ -557,10 +589,25 @@ def run_integrated(args, stats_queue, stop):
     root.bind("<Escape>", lambda _event: close())
 
     def draw(width, height, stats):
+        if canvas.winfo_width() != width or canvas.winfo_height() != height:
+            canvas.configure(width=width, height=height)
+            # Apply the new requested size to the packed canvas now
+            # (isolated Tk test: configure + idle tasks resizes the
+            # canvas in the same tick after an external Win32 move;
+            # without it the canvas keeps its stale size this frame).
+            root.update_idletasks()
         canvas.delete("all")
-        x0, y0 = 12, 38
-        x1 = min(x0 + 384, width - 10)
-        y1 = min(y0 + 196, height - 10)
+        panel_w, panel_h = args.panel_width, args.panel_height
+        if args.panel_corner.endswith("right"):
+            x0 = max(width - 10 - panel_w, 0)
+        else:
+            x0 = 12
+        if args.panel_corner.startswith("bottom"):
+            y0 = max(height - 10 - panel_h, 38)
+        else:
+            y0 = 38
+        x1 = min(x0 + panel_w, width - 10)
+        y1 = min(y0 + panel_h, height - 10)
         if x1 <= x0 or y1 <= y0:
             return
         canvas.create_rectangle(
@@ -599,6 +646,11 @@ def run_integrated(args, stats_queue, stop):
             text=f"{stats['status']} · {stats['samples']} samples",
         )
         lines = format_stats_multiline(stats, args.interval).splitlines()
+        # format_stats_multiline appends SAMPLING-LIMITED as its own
+        # line; draw() adds a dedicated bold copy below, so drop the
+        # trailing duplicate instead of showing it twice.
+        if lines and lines[-1] == "SAMPLING-LIMITED":
+            lines.pop()
         canvas.create_text(
             x0 + 14, y0 + 66, anchor="nw", fill="#e8f5e9",
             font=("Consolas", 9), justify="left",
@@ -609,10 +661,11 @@ def run_integrated(args, stats_queue, stop):
                 x0 + 14, y0 + 118, anchor="w", fill="#ffd757",
                 font=("Consolas", 9, "bold"), text="SAMPLING-LIMITED",
             )
-        gy0, gy1 = y1 - 46, y1 - 10
+        # Graph grows with panel height: fixed top, bottom anchored.
+        gy0, gy1 = y0 + 130, y1 - 10
         gx0, gx1 = x0 + 14, x1 - 14
         canvas.create_text(
-            gx0, gy0 - 5, anchor="w", fill="#9db8a0",
+            gx0 + 6, gy0 + 11, anchor="w", fill="#9db8a0",
             font=("Consolas", 8),
             text=f"frame-change history (cap {cap:.1f}/s)",
         )
@@ -640,53 +693,163 @@ def run_integrated(args, stats_queue, stop):
         hwnd = state["hwnd"]
         rect = _window_rect(hwnd) if hwnd else None
         if rect is None or rect[2] - rect[0] < 300:
-            hwnd = find_qemu_window()
-            state["hwnd"] = hwnd
-            if hwnd and state["title0"] is None:
-                found_title = _window_title(hwnd)
-                # A previous force-killed overlay may have left its
-                # FPS title behind; the pristine title is just QEMU.
-                state["title0"] = (
-                    "QEMU" if "FPS~" in found_title else found_title
-                )
-            rect = _window_rect(hwnd) if hwnd else None
+            # find_qemu_window() enumerates every window and queries
+            # each process image; at poll rate that is wasteful while
+            # QEMU is absent/minimised, so retry at most once a second.
+            now = time.monotonic()
+            if state["last_find"] == 0.0 or now - state["last_find"] >= 1.0:
+                state["last_find"] = now
+                hwnd = find_qemu_window()
+                state["hwnd"] = hwnd
+                if hwnd and state["title_hwnd"] != hwnd:
+                    # Capture the pristine title per QEMU window; a
+                    # replacement window must not inherit the old
+                    # window's saved title.
+                    if (state["title_hwnd"] is not None
+                            and state["title_hwnd"] != hwnd
+                            and state["title0"] is not None):
+                        set_window_title(
+                            state["title_hwnd"], state["title0"]
+                        )
+                    state["title_hwnd"] = hwnd
+                    found_title = _window_title(hwnd)
+                    # A previous force-killed overlay may have left
+                    # its FPS title behind; pristine title is QEMU.
+                    state["title0"] = (
+                        "QEMU" if "FPS~" in found_title else found_title
+                    )
+                rect = _window_rect(hwnd) if hwnd else None
+            if rect and rect[2] - rect[0] < 300:
+                rect = None
         if rect and rect != state["rect"]:
-            state["rect"] = rect
+            first = state["rect"] is None
             width = rect[2] - rect[0]
             height = rect[3] - rect[1]
-            root.geometry(f"{width}x{height}+{rect[0]}+{rect[1]}")
+            # Cache rect only after a successful move below: caching
+            # it beforehand would mark a failed move as current and
+            # never retry while QEMU stays static.
+            moved = True
+            if first:
+                # Establish Tk's initial size once, before any
+                # click-through styling. Size only: Tk offsets are
+                # edge-relative for negative values (secondary
+                # monitors), so the Win32 move below sets the
+                # absolute position. Guarded so a TclError here can
+                # never skip the Win32 move that follows.
+                try:
+                    root.geometry(f"{width}x{height}")
+                    root.update_idletasks()
+                except Exception:
+                    moved = False
+                # A Win32 move issued before Tk has mapped the window
+                # reports success but Tk then maps it at its managed
+                # geometry (the +100+100 startup spot), stranding the
+                # overlay there while the rect reads as cached-moved
+                # (live-verified). Until viewable, leave moved False
+                # so the next poll retries the move after mapping.
+                try:
+                    if not root.winfo_viewable():
+                        moved = False
+                except Exception:
+                    moved = False
+            # Afterwards move only via Win32 absolute coords: Tk
+            # geometry changes stop taking effect once the layered
+            # click-through styles are applied (SWP_FRAMECHANGED),
+            # and Tk offsets are edge-relative for negative values
+            # (secondary monitors). draw() re-sizes the canvas
+            # explicitly, which keeps painting correct after
+            # external moves.
+            try:
+                frame = int(str(root.wm_frame()), 0)
+                moved = _set_window_pos(
+                    frame, rect[0], rect[1], width, height,
+                ) and moved
+                if moved:
+                    # Order-B read-back correction: if click-through
+                    # styling was already applied when QEMU first
+                    # appeared, SetWindowPos can land offset by the
+                    # frame/client inset (+9,+4 live-verified). One
+                    # correction for a small (<=32px/axis) measured
+                    # offset, then cache only if left/top land within
+                    # 2px; size alone is not gated here (left/top
+                    # only) so a size-only mismatch still caches.
+                    actual = _window_rect(frame)
+                    if actual is None:
+                        moved = False
+                    elif actual[0] != rect[0] or actual[1] != rect[1]:
+                        dx = rect[0] - actual[0]
+                        dy = rect[1] - actual[1]
+                        if abs(dx) <= 32 and abs(dy) <= 32:
+                            moved = _set_window_pos(
+                                frame, rect[0] + dx, rect[1] + dy,
+                                width, height,
+                            )
+                            actual = (
+                                _window_rect(frame) if moved else None
+                            )
+                        if (actual is None
+                                or abs(rect[0] - actual[0]) > 2
+                                or abs(rect[1] - actual[1]) > 2):
+                            moved = False
+            except Exception:
+                moved = False
+            if moved:
+                state["rect"] = rect
             apply_click_through()
         return rect
 
     def poll():
-        latest = None
+        # Never let one bad frame kill tracking: log and reschedule.
         try:
-            while True:
-                latest = stats_queue.get_nowait()
-        except queue.Empty:
-            pass
-        if latest is not None:
-            state["latest"] = latest
-            if "error" not in latest:
-                frames_total = latest.get("frames_total", -1)
-                if frames_total != state["last_frames"]:
-                    state["last_frames"] = frames_total
-                    state["history"].append(
-                        latest["changed_rate"] if latest["ready"] else 0.0
-                    )
-                    state["history"] = state["history"][-120:]
-                    if state["hwnd"] and latest["ready"]:
-                        set_window_title(
-                            state["hwnd"],
-                            f"QEMU — FPS~{latest['changed_rate']:.1f} "
-                            "(sampled, Zero Sail)",
+            latest = None
+            try:
+                while True:
+                    latest = stats_queue.get_nowait()
+            except queue.Empty:
+                pass
+            if latest is not None:
+                state["latest"] = latest
+                if "error" not in latest:
+                    frames_total = latest.get("frames_total", -1)
+                    if frames_total != state["last_frames"]:
+                        state["last_frames"] = frames_total
+                        state["history"].append(
+                            latest["changed_rate"]
+                            if latest["ready"] else 0.0
                         )
-        rect = track()
-        if rect:
-            width, height = rect[2] - rect[0], rect[3] - rect[1]
-        else:
-            width, height = 420, 320
-        draw(width, height, state["latest"])
+                        state["history"] = state["history"][-120:]
+                        if state["hwnd"] and latest["ready"]:
+                            set_window_title(
+                                state["hwnd"],
+                                f"QEMU — FPS~{latest['changed_rate']:.1f} "
+                                "(sampled, Zero Sail)",
+                            )
+            rect = track()
+            if rect:
+                width, height = rect[2] - rect[0], rect[3] - rect[1]
+            else:
+                # No QEMU rect (not found yet/minimised): draw within
+                # the overlay's actual window (800x600 at startup)
+                # so panel-corner maths stays relative to the real
+                # window instead of a synthetic 420x320 box that the
+                # packed canvas cannot shrink into.
+                width = root.winfo_width()
+                height = root.winfo_height()
+                if width <= 1 or height <= 1:
+                    width, height = 420, 320
+            draw(width, height, state["latest"])
+        except Exception:
+            traceback.print_exc()
+        finally:
+            # Increment/check here so a persistent track()/draw()
+            # failure cannot block the periodic reapply (~2 s:
+            # Tk/geometry churn can reset Win32 styles).
+            state["polls"] += 1
+            if state["polls"] % 17 == 0:
+                try:
+                    apply_click_through()
+                except Exception:
+                    traceback.print_exc()
         if not state["closed"]:
             root.after(120, poll)
 
@@ -735,6 +898,17 @@ def main(argv=None):
     parser.add_argument("--hide-console", action="store_true",
                         help="hide this process's console window "
                              "(Windows; or launch with pythonw)")
+    parser.add_argument("--panel-width", type=int, default=384,
+                        help="integrated panel width px, 260-1200 "
+                             "(default: 384)")
+    parser.add_argument("--panel-height", type=int, default=196,
+                        help="integrated panel height px, 170-1200 "
+                             "(default: 196; taller grows the graph)")
+    parser.add_argument("--panel-corner", default="top-left",
+                        choices=["top-left", "top-right", "bottom-left",
+                                 "bottom-right"],
+                        help="integrated panel corner inside the QEMU "
+                             "window (default: top-left)")
     args = parser.parse_args(argv)
 
     if not 1 <= args.port <= 65535:
@@ -745,6 +919,10 @@ def main(argv=None):
         parser.error("--window-seconds must be finite and at least 2")
     if not math.isfinite(args.alpha) or not 0.05 <= args.alpha <= 1.0:
         parser.error("--alpha must be between 0.05 and 1.0")
+    if not 260 <= args.panel_width <= 1200:
+        parser.error("--panel-width must be between 260 and 1200")
+    if not 170 <= args.panel_height <= 1200:
+        parser.error("--panel-height must be between 170 and 1200")
     if args.hide_console:
         _hide_console_window()
 
