@@ -164,6 +164,35 @@ pub fn recommend_accel(os: &str, arch: &str, has_hardware_virt: bool) -> &'stati
     }
 }
 
+/// Whether hardware virtualization counts as present for `recommend_accel`:
+/// a running hypervisor proves it (the CPUID virt bits are masked while one
+/// runs; see `run`), otherwise the raw CPUID virt bit decides. Shared by
+/// `run` and `recommended_accel_only` so the two derivations cannot drift.
+fn has_hardware_virt(hypervisor_present: bool, cpuid_virt: Option<bool>) -> bool {
+    hypervisor_present || cpuid_virt.unwrap_or(false)
+}
+
+/// Recommended accelerator without the full probe: compile-time OS/arch plus
+/// the CPUID virtualization check only — no `System::new_all`, no disk
+/// enumeration, and no Windows PowerShell/CIM enrichment (`enrich_disk_kinds`
+/// stays exclusive to `run`, i.e. the `probe` subcommand). Every other
+/// subcommand needs only this string for its default `--accel`.
+///
+/// Replicates `run`'s derivation exactly: `cpu_virtualization` reports a
+/// running hypervisor as present, which `has_hardware_virt` counts as
+/// hardware virtualization available; on non-x86_64 the CPUID helper
+/// returns `None`, so the result falls back per `recommend_accel` (e.g.
+/// macOS aarch64 still yields "hvf", linux aarch64 yields "tcg").
+pub fn recommended_accel_only() -> String {
+    let (hypervisor_present, cpuid_virt, _cpuid_nested) = cpu_virtualization();
+    recommend_accel(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        has_hardware_virt(hypervisor_present, cpuid_virt),
+    )
+    .to_string()
+}
+
 /// Collect the full probe report: sysinfo OS/CPU/memory/disks, direct
 /// CPUID virtualization bits, the hypervisor-present inference, Windows
 /// disk-kind enrichment, disk ranking (SSD, then HDD, then unknown;
@@ -189,7 +218,7 @@ pub fn run() -> ProbeReport {
     } else {
         (cpuid_virt, cpuid_nested, "cpuid")
     };
-    let has_virt = hardware_virt.unwrap_or(false);
+    let has_virt = has_hardware_virt(hypervisor_present, cpuid_virt);
 
     let mut disks: Vec<DiskInfo> = Disks::new_with_refreshed_list()
         .iter()
@@ -325,7 +354,7 @@ pub fn print_human(r: &ProbeReport) {
 
 #[cfg(test)]
 mod tests {
-    use super::recommend_accel;
+    use super::{has_hardware_virt, recommend_accel};
 
     #[test]
     fn accel_selection() {
@@ -337,5 +366,16 @@ mod tests {
         assert_eq!(recommend_accel("macos", "x86_64", true), "hvf");
         assert_eq!(recommend_accel("macos", "x86_64", false), "tcg");
         assert_eq!(recommend_accel("freebsd", "x86_64", true), "tcg");
+    }
+
+    #[test]
+    fn hardware_virt_inference() {
+        // A running hypervisor proves hardware virt even when the CPUID
+        // virt bits are masked (None) or read false.
+        assert!(has_hardware_virt(true, Some(false)));
+        assert!(has_hardware_virt(true, None));
+        assert!(has_hardware_virt(false, Some(true)));
+        assert!(!has_hardware_virt(false, Some(false)));
+        assert!(!has_hardware_virt(false, None));
     }
 }

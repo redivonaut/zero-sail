@@ -1,5 +1,5 @@
 //! zero-sail CLI entry point: parse a subcommand, build a `QemuConfig`
-//! (default accelerator comes from a fresh `probe::run()`), layer the
+//! (default accelerator comes from `probe::recommended_accel_only()`), layer the
 //! shared flags (`parse_config_args`) and the subcommand's own flags on
 //! top, then delegate to `supervisor::run_*`. Each `run_*` returns either
 //! a joined step summary (printed to stdout, exit success) or an error
@@ -344,7 +344,7 @@ fn main() -> ExitCode {
             let cfg = parse_config_args(
                 &args,
                 QemuConfig {
-                    accel: probe::run().recommended_accel,
+                    accel: probe::recommended_accel_only(),
                     ..QemuConfig::default()
                 },
             );
@@ -362,7 +362,7 @@ fn main() -> ExitCode {
             let cfg = parse_config_args(
                 &args,
                 QemuConfig {
-                    accel: probe::run().recommended_accel,
+                    accel: probe::recommended_accel_only(),
                     ..QemuConfig::default()
                 },
             );
@@ -379,7 +379,7 @@ fn main() -> ExitCode {
         }
         "boot-linux" => {
             let mut cfg = QemuConfig {
-                accel: probe::run().recommended_accel,
+                accel: probe::recommended_accel_only(),
                 memory_mb: 1024,
                 smp: 1,
                 no_reboot: true,
@@ -449,7 +449,7 @@ fn main() -> ExitCode {
         "boot-android" => {
             let prof = guest_profile(&args);
             let mut cfg = QemuConfig {
-                accel: probe::run().recommended_accel,
+                accel: probe::recommended_accel_only(),
                 memory_mb: 4096,
                 smp: 4,
                 machine: Some("q35".to_string()),
@@ -571,7 +571,7 @@ fn main() -> ExitCode {
         "fgo-test" => {
             let prof = guest_profile(&args);
             let mut cfg = QemuConfig {
-                accel: probe::run().recommended_accel,
+                accel: probe::recommended_accel_only(),
                 memory_mb: 8192,
                 smp: 4,
                 machine: Some("q35".to_string()),
